@@ -1,0 +1,297 @@
+"""Template matching and the template index.
+
+Templates are PNG crops taken during calibration at a known screen width
+(`ref_width`). At runtime they are rescaled to the width of the current
+screenshot, so one calibration works on other resolutions of the same aspect
+ratio and roughly works across aspect ratios too.
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from .config import TEMPLATE_DIR
+
+INDEX_PATH = TEMPLATE_DIR / "index.json"
+
+
+@dataclass
+class Match:
+    name: str
+    score: float
+    x: int
+    y: int
+    w: int
+    h: int
+
+    @property
+    def cx(self) -> int:
+        return self.x + self.w // 2
+
+    @property
+    def cy(self) -> int:
+        return self.y + self.h // 2
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"<{self.name} {self.score:.3f} @({self.cx},{self.cy})>"
+
+
+def imread(path: str | Path) -> np.ndarray | None:
+    import cv2
+
+    path = str(path)
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def imwrite(path: str | Path, image: np.ndarray) -> bool:
+    import cv2
+
+    ext = Path(str(path)).suffix or ".png"
+    ok, encoded = cv2.imencode(ext, image)
+    if not ok:
+        return False
+    Path(str(path)).parent.mkdir(parents=True, exist_ok=True)
+    encoded.tofile(str(path))
+    return True
+
+
+def _to_gray(image: np.ndarray) -> np.ndarray:
+    import cv2
+
+    if image.ndim == 2:
+        return image
+    if image.shape[2] == 4:
+        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+
+class TemplateSet:
+    def __init__(self, directory: Path | None = None):
+        self.directory = Path(directory or TEMPLATE_DIR)
+        self.ref_width = 0
+        self.index: dict[str, dict] = {}
+        self._cache: dict[tuple[str, int], np.ndarray] = {}
+        self.reload()
+
+    def reload(self) -> None:
+        self.index = {}
+        self.ref_width = 0
+        path = self.directory / "index.json"
+        if path.exists():
+            with path.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.ref_width = int(data.get("ref_width") or 0)
+            self.index = dict(data.get("templates") or {})
+        else:
+            # Accept a bare folder of PNGs as a fallback.
+            for png in sorted(self.directory.glob("*.png")):
+                if png.name in ("screen.png", "index.png"):
+                    continue
+                self.index[png.stem] = {"file": png.name, "box": [0, 0, 0, 0]}
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(self.index)
+
+    def has(self, name: str) -> bool:
+        return name in self.index
+
+    def path_of(self, name: str) -> Path:
+        entry = self.index.get(name) or {}
+        return self.directory / str(entry.get("file") or f"{name}.png")
+
+    def get(self, name: str) -> np.ndarray | None:
+        path = self.path_of(name)
+        if not path.exists():
+            return None
+        return imread(path)
+
+    def save(self, name: str, crop: np.ndarray, ref_width: int, box=None) -> None:
+        safe = "".join(ch for ch in name if ch.isalnum() or ch in "_-")
+        if not safe:
+            raise ValueError("template name must contain letters, digits, - or _")
+        crop = crop.copy()
+        imwrite(self.directory / f"{safe}.png", crop)
+        self.index[safe] = {
+            "file": f"{safe}.png",
+            "box": list(box) if box else [0, 0, crop.shape[1], crop.shape[0]],
+        }
+        if ref_width:
+            self.ref_width = int(ref_width)
+        self._cache.clear()
+        self._write_index()
+
+    def remove(self, name: str) -> None:
+        entry = self.index.pop(name, None)
+        if entry:
+            path = self.directory / str(entry.get("file") or f"{name}.png")
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            self._cache.clear()
+            self._write_index()
+
+    def _write_index(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        payload = {"ref_width": int(self.ref_width), "templates": self.index}
+        with (self.directory / "index.json").open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+
+    # -- matching --------------------------------------------------------
+    def scaled(self, name: str, screen_width: int, scale_override: float | None = None) -> np.ndarray | None:
+        import cv2
+
+        image = self.get(name)
+        if image is None:
+            return None
+        if scale_override is not None:
+            scale = scale_override
+        elif self.ref_width > 0 and screen_width > 0:
+            scale = screen_width / float(self.ref_width)
+        else:
+            scale = 1.0
+        key = (name, max(1, int(round(scale * 1000))))
+        if key in self._cache:
+            return self._cache[key]
+        if abs(scale - 1.0) > 0.01:
+            new_w = max(4, int(round(image.shape[1] * scale)))
+            new_h = max(4, int(round(image.shape[0] * scale)))
+            interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+            image = cv2.resize(image, (new_w, new_h), interpolation=interp)
+        self._cache[key] = image
+        return image
+
+    def find(
+        self,
+        name: str,
+        screen: np.ndarray,
+        threshold: float,
+        region: tuple[int, int, int, int] | None = None,
+        scale_override: float | None = None,
+    ) -> Match | None:
+        base = self.scaled(name, screen.shape[1], scale_override)
+        if base is None:
+            return None
+        best: Match | None = None
+        for factor in self._scale_factors(scale_override, screen.shape[1]):
+            candidate = base
+            if abs(factor - 1.0) > 0.001:
+                import cv2
+
+                candidate = cv2.resize(
+                    base,
+                    (
+                        max(4, int(round(base.shape[1] * factor))),
+                        max(4, int(round(base.shape[0] * factor))),
+                    ),
+                    interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_LINEAR,
+                )
+            match = match_template(screen, candidate, name, region)
+            if match and (best is None or match.score > best.score):
+                best = match
+        if best and best.score >= threshold:
+            return best
+        return None
+
+    def _scale_factors(self, scale_override: float | None, screen_width: int) -> list[float]:
+        if scale_override is not None:
+            return [1.0]
+        if self.ref_width <= 0:
+            return [1.0]
+        ratio = screen_width / float(self.ref_width)
+        if abs(ratio - 1.0) < 0.02:
+            return [1.0]
+        return [0.97, 1.0, 1.03]
+
+    def find_any(
+        self,
+        names: list[str],
+        screen: np.ndarray,
+        threshold: float,
+        region=None,
+    ) -> Match | None:
+        best: Match | None = None
+        for name in names:
+            match = self.find(name, screen, threshold, region)
+            if match and (best is None or match.score > best.score):
+                best = match
+        return best
+
+
+def match_template(
+    screen: np.ndarray,
+    template: np.ndarray,
+    name: str,
+    region: tuple[int, int, int, int] | None = None,
+) -> Match | None:
+    """Normalized correlation of one template against the screen (or a region)."""
+    import cv2
+
+    gray = _to_gray(screen)
+    tpl = _to_gray(template)
+    if tpl.shape[0] < 3 or tpl.shape[1] < 3:
+        return None
+    offset_x = offset_y = 0
+    if region:
+        x, y, w, h = region
+        x = max(0, min(x, gray.shape[1] - 1))
+        y = max(0, min(y, gray.shape[0] - 1))
+        w = max(1, min(w, gray.shape[1] - x))
+        h = max(1, min(h, gray.shape[0] - y))
+        gray = gray[y : y + h, x : x + w]
+        offset_x, offset_y = x, y
+    if gray.shape[0] < tpl.shape[0] or gray.shape[1] < tpl.shape[1]:
+        return None
+
+    flat = float(tpl.std()) < 2.0
+    if flat:
+        result = cv2.matchTemplate(gray, tpl, cv2.TM_SQDIFF_NORMED)
+        score_matrix = 1.0 - result
+    else:
+        result = cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED)
+        score_matrix = result
+
+    _, max_val, _, max_loc = cv2.minMaxLoc(score_matrix)
+    h, w = tpl.shape[:2]
+    return Match(
+        name=name,
+        score=float(max_val),
+        x=int(max_loc[0]) + offset_x,
+        y=int(max_loc[1]) + offset_y,
+        w=int(w),
+        h=int(h),
+    )
+
+
+def changed(a: np.ndarray, b: np.ndarray, threshold: float = 6.0) -> bool:
+    """True when two screenshots differ enough to count as a new screen."""
+    if a.shape != b.shape:
+        return True
+    diff = np.abs(a.astype(np.int16) - b.astype(np.int16))
+    return float(diff.mean()) > threshold
+
+
+def hex_to_bgr(value: str) -> tuple[int, int, int]:  # pragma: no cover - helper
+    value = value.lstrip("#")
+    r, g, b = (int(value[i : i + 2], 16) for i in (0, 2, 4))
+    return b, g, r
+
+
+def clamp(value: int, low: int, high: int) -> int:
+    return int(max(low, min(int(value), high)))
+
+
+def distance(a: tuple[int, int], b: tuple[int, int]) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])

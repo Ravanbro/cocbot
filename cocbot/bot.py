@@ -1,0 +1,408 @@
+"""The farming loop: home -> attack -> deploy -> return home -> train.
+
+The loop is template driven. `cocbot calibrate` records each button once; the
+state machine below only presses what it can see, and stops instead of tapping
+blindly when the screen becomes unfamiliar.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from pathlib import Path
+
+from . import config as config_mod
+from . import vision
+from .device import BaseDevice, make_device
+from .vision import Match, TemplateSet
+
+log = logging.getLogger("cocbot")
+
+GAME_PACKAGE = "com.supercell.clashofclans"
+
+# Templates the attack loop cannot work without.
+REQUIRED = [
+    "attack_button",
+    "find_match",
+    "end_battle",
+    "return_home",
+    "surrender",
+    "surrender_confirm",
+    "ok_button",
+]
+
+# Optional: training, extra dialogs, builder menu.
+OPTIONAL = [
+    "next_button",
+    "reload",
+    "maintenance",
+    "troop_slot",
+    "army_icon",
+    "quick_train",
+    "close_x",
+    "builder_icon",
+]
+
+
+class BotStuck(RuntimeError):
+    pass
+
+
+class Bot:
+    def __init__(
+        self,
+        cfg: dict | None = None,
+        device: BaseDevice | None = None,
+        templates: TemplateSet | None = None,
+        dry_run: bool = False,
+    ):
+        self.cfg = cfg or config_mod.load()
+        self.device = device or make_device(self.cfg)
+        self.templates = templates or TemplateSet()
+        self.dry_run = dry_run
+        self.threshold = float(self.cfg["vision"]["threshold"])
+        self.pause = time.sleep
+        self.screen = None
+        self.unknown_steps = 0
+        self.attacks = 0
+        self.attacks_since_break = 0
+        self.fail_dir = config_mod.LOG_DIR / "fail"
+        self.fail_dir.mkdir(parents=True, exist_ok=True)
+        self.width = self.height = 0
+        self.started_at = time.time()
+        self.stats: dict = {
+            "attacks": 0,
+            "sessions": 0,
+            "unknown_screens": 0,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+
+    # -- primitives ------------------------------------------------------
+    def attach(self) -> None:
+        self.width, self.height = self.device.probe()
+        self.templates.reload()
+        log.info(
+            "backend=%s screen=%dx%d templates=%d",
+            self.device.name,
+            self.width,
+            self.height,
+            len(self.templates.names),
+        )
+
+    def shot(self):
+        self.screen = self.device.screencap()
+        self.height, self.width = self.screen.shape[:2]
+        return self.screen
+
+    def missing_templates(self) -> list[str]:
+        return [name for name in REQUIRED if not self.templates.has(name)]
+
+    def find(self, names: list[str], region=None) -> Match | None:
+        if self.screen is None:
+            self.shot()
+        return self.templates.find_any(list(names), self.screen, self.threshold, region)
+
+    def tap(self, x: float, y: float) -> None:
+        jitter = int(self.cfg["safety"].get("jitter_px", 5))
+        tx = int(x + random.uniform(-jitter, jitter))
+        ty = int(y + random.uniform(-jitter, jitter))
+        tx = max(1, min(tx, max(1, self.width - 2)))
+        ty = max(1, min(ty, max(1, self.height - 2)))
+        if self.dry_run:
+            log.info("dry-run tap %d,%d", tx, ty)
+            return
+        self.device.tap(tx, ty)
+
+    def tap_frac(self, fx: float, fy: float) -> None:
+        self.tap(self.width * fx, self.height * fy)
+
+    def tap_match(self, match: Match) -> None:
+        self.tap(match.cx, match.cy)
+
+    def pause_random(self, low: float, high: float) -> None:
+        duration = random.uniform(low, high) * float(
+            self.cfg["safety"].get("delay_scale", 1.0)
+        )
+        if duration > 0:
+            self.pause(duration)
+
+    def wait_for(
+        self,
+        names: list[str],
+        timeout: float,
+        interval: float | None = None,
+    ) -> Match | None:
+        interval = interval or float(
+            self.cfg["safety"].get("screenshot_interval", 0.35)
+        )
+        deadline = time.time() + timeout
+        while True:
+            self.shot()
+            match = self.find(names)
+            if match:
+                return match
+            if time.time() >= deadline:
+                return None
+            self.pause(interval)
+
+    # -- actions ---------------------------------------------------------
+    def open_game(self) -> None:
+        if self.dry_run:
+            return
+        if not self.device.package_installed(GAME_PACKAGE):
+            raise BotStuck(
+                f"{GAME_PACKAGE} is not installed on the controlled device"
+            )
+        self.device.start(GAME_PACKAGE)
+
+    def keep_awake(self) -> None:
+        """Screen must stay on or screencap returns the lock screen."""
+        for command in (
+            "svc power stayon true",
+            "input keyevent KEYCODE_WAKEUP",
+            "wm dismiss-keyguard",
+        ):
+            try:
+                self.device.shell(command)
+            except Exception as exc:  # non fatal, e.g. fake device
+                log.debug("keep_awake %r: %s", command, exc)
+
+    def dismiss_dialog(self) -> bool:
+        match = self.find(["ok_button"])
+        if match:
+            self.tap_match(match)
+            self.pause_random(0.8, 1.6)
+            return True
+        return False
+
+    def do_attack(self, battle_match: Match) -> None:
+        """Deploy, wait for the result screen, then go home."""
+        start = time.time()
+        self.deploy()
+        max_seconds = float(self.cfg["farm"].get("battle_max_seconds", 210))
+        result = self.wait_for(["return_home"], timeout=max_seconds, interval=1.5)
+        if not result:
+            log.warning("battle did not end in %.0fs, surrendering", max_seconds)
+            self.surrender()
+            result = self.wait_for(["return_home"], timeout=30, interval=1.0)
+        if result:
+            self.tap_match(result)
+            self.pause_random(1.2, 2.4)
+        self.attacks += 1
+        self.attacks_since_break += 1
+        self.stats["attacks"] = self.attacks
+        log.info("attack #%d finished in %.0fs", self.attacks, time.time() - start)
+
+    def deploy(self) -> None:
+        """Tap a troop card, then scatter taps along the chosen edge."""
+        farm = self.cfg["farm"]
+        band = farm.get("deploy_band", [0.62, 0.94])
+        columns = int(farm.get("deploy_columns", 7))
+        repeats = int(farm.get("troop_repeat", 4))
+
+        slot = self.find(["troop_slot"])
+        if slot:
+            self.tap_match(slot)
+        else:
+            self.tap_frac(0.13, 0.93)
+        self.pause_random(0.3, 0.7)
+
+        for _ in range(repeats):
+            for column in range(columns):
+                fx = (column + 0.5) / columns + random.uniform(-0.03, 0.03)
+                fy = random.uniform(band[0], band[1])
+                self.tap_frac(fx, fy)
+                self.pause_random(0.12, 0.35)
+            # Battle can end mid-deploy (army wiped); stop tapping the map then.
+            self.shot()
+            if self.find(["return_home"]):
+                return
+            self.pause_random(0.4, 0.9)
+
+    def surrender(self) -> None:
+        flag = self.find(["surrender", "end_battle"])
+        if not flag:
+            return
+        self.tap_match(flag)
+        self.pause_random(0.8, 1.4)
+        confirm = self.wait_for(["surrender_confirm"], timeout=10)
+        if confirm:
+            self.tap_match(confirm)
+            self.pause_random(1.0, 1.8)
+
+    def train(self) -> bool:
+        """Quick-train a saved army if the templates for it are calibrated."""
+        if not (self.templates.has("army_icon") and self.templates.has("quick_train")):
+            return False
+        self.shot()
+        army = self.find(["army_icon"])
+        if not army:
+            return False
+        self.tap_match(army)
+        self.pause_random(1.0, 2.0)
+        quick = self.wait_for(["quick_train"], timeout=8)
+        if not quick:
+            self.close_overlay()
+            return False
+        self.tap_match(quick)
+        self.pause_random(0.8, 1.6)
+        close = self.find(["close_x"])
+        if close:
+            self.tap_match(close)
+        else:
+            self.device.key("KEYCODE_BACK")
+        self.pause_random(1.0, 2.0)
+        log.info("army queued")
+        return True
+
+    def close_overlay(self) -> None:
+        close = self.find(["close_x"])
+        if close:
+            self.tap_match(close)
+        else:
+            self.device.key("KEYCODE_BACK")
+        self.pause_random(0.6, 1.2)
+
+    # -- state machine ---------------------------------------------------
+    def step(self) -> str:
+        """Detect the current screen and do the matching action."""
+        self.shot()
+
+        match = self.find(["return_home"])
+        if match:
+            self.tap_match(match)
+            self.pause_random(1.0, 2.2)
+            self.unknown_steps = 0
+            return "return_home"
+
+        match = self.find(["end_battle"])
+        if match:
+            self.unknown_steps = 0
+            self.do_attack(match)
+            return "attack"
+
+        match = self.find(["find_match"])
+        if match:
+            self.tap_match(match)
+            self.pause_random(1.5, 3.0)
+            battle = self.wait_for(["end_battle"], timeout=45, interval=1.0)
+            self.unknown_steps = 0
+            if battle:
+                # Already scouting: deploy in the next step so one loop = one attack.
+                return "match_found"
+            return "find_match"
+
+        match = self.find(["attack_button"])
+        if match:
+            self.tap_match(match)
+            if not self.wait_for(["find_match"], timeout=12):
+                log.warning("attack menu did not open")
+            self.unknown_steps = 0
+            return "attack_button"
+
+        if self.dismiss_dialog():
+            self.unknown_steps = 0
+            return "dialog"
+
+        self.unknown_steps += 1
+        self.stats["unknown_screens"] = self.stats.get("unknown_screens", 0) + 1
+        path = self.fail_dir / f"unknown_{int(time.time())}.png"
+        vision.imwrite(path, self.screen)
+        log.warning("unknown screen (step %d), saved %s", self.unknown_steps, path)
+        self.pause_random(1.0, 2.0)
+        return "unknown"
+
+    def recover(self) -> None:
+        """Restart CoC and wait until a known screen shows up."""
+        log.info("recovering: restarting game")
+        self.open_game()
+        deadline = time.time() + 150
+        while time.time() < deadline:
+            self.shot()
+            if self.find(["attack_button", "find_match", "return_home"]):
+                log.info("recovered")
+                return
+            if self.dismiss_dialog():
+                continue
+            self.pause(3.0)
+        raise BotStuck("could not recover to the home screen")
+
+    # -- main loop -------------------------------------------------------
+    def run(self, max_minutes: float | None = None) -> dict:
+        self.attach()
+        self.keep_awake()
+        missing = self.missing_templates()
+        if missing:
+            raise BotStuck(
+                "missing templates: "
+                + ", ".join(missing)
+                + " - run `python -m cocbot calibrate`"
+            )
+        self.open_game()
+        self.pause_random(3.0, 6.0)
+
+        minutes = (
+            float(max_minutes)
+            if max_minutes is not None
+            else float(self.cfg["safety"].get("max_runtime_minutes", 180))
+        )
+        deadline = time.time() + minutes * 60
+        max_unknown = int(self.cfg["safety"].get("max_unknown_steps", 10))
+        break_every = int(self.cfg["farm"].get("attacks_before_break", 12))
+        break_range = self.cfg["farm"].get("break_minutes", [8, 20])
+        train_each = bool(self.cfg["farm"].get("train_each_attack", True))
+        self.stats["sessions"] = int(self.stats.get("sessions", 0)) + 1
+        log.info("bot started for up to %.0f minutes", minutes)
+
+        try:
+            while time.time() < deadline:
+                try:
+                    label = self.step()
+                except BotStuck:
+                    raise
+                except Exception as exc:  # transient device hiccup
+                    log.warning("step failed: %s", exc)
+                    self.pause(5.0)
+                    continue
+
+                if label == "unknown" and self.unknown_steps >= max_unknown:
+                    self.recover()
+                    self.unknown_steps = 0
+                    continue
+
+                if label == "return_home" and train_each:
+                    try:
+                        self.train()
+                    except Exception as exc:
+                        log.debug("train skipped: %s", exc)
+
+                if break_every > 0 and self.attacks_since_break >= break_every:
+                    self.attacks_since_break = 0
+                    self.take_break(break_range)
+        finally:
+            self.write_stats()
+
+        return self.stats
+
+    def take_break(self, break_range) -> None:
+        values = list(break_range) + [10, 20]
+        minutes = random.uniform(float(values[0]), float(values[1]))
+        log.info("taking a %.0f minute break", minutes)
+        end = time.time() + minutes * 60
+        while time.time() < end:
+            self.pause(max(0.0, min(60.0, end - time.time())))
+        log.info("break over")
+
+    def write_stats(self) -> Path:
+        self.stats["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.stats["runtime_seconds"] = int(time.time() - self.started_at)
+        self.stats["attacks_per_hour"] = round(
+            self.attacks / max(1e-6, (time.time() - self.started_at) / 3600.0), 2
+        )
+        path = config_mod.LOG_DIR / "stats.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as fh:
+            json.dump(self.stats, fh, indent=2)
+            fh.write("\n")
+        return path

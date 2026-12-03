@@ -1,0 +1,8 @@
+{
+  "steps": [
+    { "tap": "attack_button", "timeout": 10 },
+    { "wait": "find_match", "timeout": 15 },
+    { "tap": "find_match" },
+    { "wait": "end_battle", "timeout": 45 }
+  ]
+}

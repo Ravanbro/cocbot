@@ -1,0 +1,15 @@
+# runtime output
+logs/
+templates/*.png
+templates/index.json
+config.json
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+# editor / os
+.DS_Store
+*.swp
