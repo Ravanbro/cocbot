@@ -104,33 +104,41 @@ class RishDevice(BaseDevice):
 
     def shell(self, command: str, timeout: int | None = None) -> ShellResult:
         binary = self.cfg.get("rish", "rish")
-        # Shizuku wakes up slowly; retry screencap only, since input commands
-        # must never be sent twice.
-        for attempt in range(2):
+        # Shizuku wakes up slowly. "blocked" means the command never ran, so
+        # resending is safe; a timeout might mean it ran, so only screencap
+        # (idempotent) is retried after one.
+        for attempt in range(6):
             try:
                 proc = subprocess.run(
                     [binary, "-c", command],
                     capture_output=True,
                     timeout=timeout or self.timeout,
                 )
-                break
             except FileNotFoundError as exc:
                 raise DeviceError(f"rish not found: {exc}") from exc
             except subprocess.TimeoutExpired as exc:
-                if command.startswith("screencap") and not attempt:
-                    time.sleep(1.0)
+                if command.startswith("screencap") and attempt < 5:
+                    time.sleep(2.0)
                     continue
                 raise DeviceError(
                     "rish timed out. Shizuku is likely asleep: disable battery "
                     "optimization for OpenCode and Shizuku, then reconnect."
                 ) from exc
-        out = proc.stdout.decode("utf-8", "replace")
-        err = proc.stderr.decode("utf-8", "replace")
-        if "Shizuku" in out + err and ("timeout" in (out + err).lower() or "blocked" in (out + err).lower()):
-            raise DeviceError(
-                "Shizuku connection blocked: " + (out + err).strip()[:300]
+            out = proc.stdout.decode("utf-8", "replace")
+            err = proc.stderr.decode("utf-8", "replace")
+            blocked = "Shizuku" in out + err and (
+                "timeout" in (out + err).lower() or "blocked" in (out + err).lower()
             )
-        return ShellResult(proc.returncode, out, err)
+            if blocked and attempt < 5:
+                time.sleep(3.0)
+                continue
+            if blocked:
+                raise DeviceError(
+                    "Shizuku connection blocked after 6 tries: "
+                    + (out + err).strip()[:300]
+                )
+            return ShellResult(proc.returncode, out, err)
+
 
     def screencap(self) -> np.ndarray:
         self._capture_to_file()

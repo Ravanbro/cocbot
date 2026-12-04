@@ -39,6 +39,8 @@ OPTIONAL = [
     "reload",
     "maintenance",
     "try_again",
+    "skip_button",
+    "chest",
     "troop_slot",
     "army_icon",
     "quick_train",
@@ -349,6 +351,28 @@ class Bot:
             self.pause_random(2.0, 3.0)
             return "retry"
 
+        # Loot chest reward screen: tap the chest, then Skip if it shows.
+        chest = self.find(["chest"])
+        if chest:
+            log.info("opening reward chest")
+            self.tap_match(chest)
+            self.pause_random(1.5, 2.5)
+            self.shot()
+            skip = self.find(["skip_button"])
+            if skip:
+                self.tap_match(skip)
+                self.pause_random(1.0, 2.0)
+            return "chest"
+
+        # Loot chest / cutscene overlay after a battle: Skip sits bottom-right.
+        # The position guard keeps a stray "Skip" match from stealing taps.
+        skip = self.find(["skip_button"])
+        if skip and skip.cx > self.width * 0.7 and skip.cy > self.height * 0.7:
+            log.info("dismissing reward screen")
+            self.tap_match(skip)
+            self.pause_random(1.0, 2.0)
+            return "skip"
+
         # CoC is always landscape. A portrait frame means the game lost the
         # foreground (launcher, dialog, other app): taps would go nowhere.
         if self.device.name != "fake" and self.height > self.width:
@@ -430,13 +454,19 @@ class Bot:
                 return
             if self.dismiss_dialog():
                 continue
+            skip = self.find(["skip_button"])
+            if skip and skip.cx > self.width * 0.7 and skip.cy > self.height * 0.7:
+                self.tap_match(skip)
+                continue
+            chest = self.find(["chest"])
+            if chest:
+                self.tap_match(chest)
+                continue
             self.pause(3.0)
         raise BotStuck("could not recover to the home screen")
 
     # -- main loop -------------------------------------------------------
     def run(self, max_minutes: float | None = None) -> dict:
-        self.attach()
-        self.keep_awake()
         missing = self.missing_templates()
         if missing:
             raise BotStuck(
@@ -444,7 +474,18 @@ class Bot:
                 + ", ".join(missing)
                 + " - run `python -m cocbot calibrate`"
             )
-        self.open_game()
+        # Startup can hit a sleeping Shizuku; the connection usually returns.
+        for attempt in range(4):
+            try:
+                self.attach()
+                self.keep_awake()
+                self.open_game()
+                break
+            except Exception as exc:
+                if attempt == 3:
+                    raise
+                log.warning("startup failed (%s), retrying in 20s", exc)
+                time.sleep(20.0)
         self.pause_random(3.0, 6.0)
 
         minutes = (
