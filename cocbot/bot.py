@@ -25,6 +25,7 @@ GAME_PACKAGE = "com.supercell.clashofclans"
 REQUIRED = [
     "attack_button",
     "find_match",
+    "attack_now",
     "end_battle",
     "return_home",
     "surrender",
@@ -81,6 +82,9 @@ class Bot:
     # -- primitives ------------------------------------------------------
     def attach(self) -> None:
         self.width, self.height = self.device.probe()
+        # wm size reports the physical portrait size; the screenshot is the
+        # real (game) surface, so trust it for all coordinate math.
+        self.shot()
         self.templates.reload()
         log.info(
             "backend=%s screen=%dx%d templates=%d",
@@ -282,7 +286,7 @@ class Bot:
             self.do_attack(match)
             return "attack"
 
-        match = self.find(["find_match"])
+        match = self.find(["attack_now"])
         if match:
             self.tap_match(match)
             self.pause_random(1.5, 3.0)
@@ -291,6 +295,13 @@ class Bot:
             if battle:
                 # Already scouting: deploy in the next step so one loop = one attack.
                 return "match_found"
+            return "attack_now"
+
+        match = self.find(["find_match"])
+        if match:
+            self.tap_match(match)
+            self.pause_random(1.5, 3.0)
+            self.unknown_steps = 0
             return "find_match"
 
         match = self.find(["attack_button"])

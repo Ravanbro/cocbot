@@ -25,6 +25,7 @@ W, H = 720, 1280
 BUTTONS = {
     "attack_button": (40, 1100, 170, 130),
     "find_match": (240, 860, 250, 120),
+    "attack_now": (520, 1040, 160, 120),
     "end_battle": (560, 40, 120, 110),
     "surrender": (40, 40, 110, 100),
     "surrender_confirm": (250, 600, 220, 100),
@@ -66,6 +67,7 @@ def build_frames() -> dict[str, np.ndarray]:
     return {
         "home": frame((35, 90, 45), 1, ["attack_button"]),
         "attack_menu": frame((40, 40, 70), 2, ["find_match"]),
+        "army": frame((45, 70, 55), 5, ["attack_now"]),
         "battle": frame((70, 55, 30), 3, ["end_battle", "surrender", "surrender_confirm"]),
         "result": frame((25, 25, 25), 4, ["return_home", "ok_button"]),
     }
@@ -90,6 +92,8 @@ class ScriptDevice(FakeDevice):
         if self.frame == "home" and hit(x, y, "attack_button"):
             self.frame = "attack_menu"
         elif self.frame == "attack_menu" and hit(x, y, "find_match"):
+            self.frame = "army"
+        elif self.frame == "army" and hit(x, y, "attack_now"):
             self.frame = "battle"
             self.deploy_taps = 0
         elif self.frame == "battle":
@@ -120,6 +124,7 @@ def calibrate_templates(directory: Path, frames: dict[str, np.ndarray]) -> Templ
     for name, source in (
         ("attack_button", "home"),
         ("find_match", "attack_menu"),
+        ("attack_now", "army"),
         ("end_battle", "battle"),
         ("surrender", "battle"),
         ("surrender_confirm", "battle"),
@@ -154,6 +159,7 @@ def main() -> int:
     assert device.taps, "bot never tapped"
     assert any(near(tap, center("attack_button")) for tap in device.taps), "attack button missed"
     assert any(near(tap, center("find_match")) for tap in device.taps), "find match missed"
+    assert any(near(tap, center("attack_now")) for tap in device.taps), "attack now missed"
     assert any(near(tap, center("return_home")) for tap in device.taps), "return home missed"
 
     # Resolution independence: same templates, 1.5x screen.

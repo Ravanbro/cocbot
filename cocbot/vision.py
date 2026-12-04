@@ -124,7 +124,7 @@ class TemplateSet:
         imwrite(self.directory / f"{safe}.png", crop)
         self.index[safe] = {
             "file": f"{safe}.png",
-            "box": list(box) if box else [0, 0, crop.shape[1], crop.shape[0]],
+            "box": [int(v) for v in box] if box else [0, 0, int(crop.shape[1]), int(crop.shape[0])],
         }
         if ref_width:
             self.ref_width = int(ref_width)
@@ -144,7 +144,13 @@ class TemplateSet:
 
     def _write_index(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        payload = {"ref_width": int(self.ref_width), "templates": self.index}
+        payload = {
+            "ref_width": int(self.ref_width),
+            "templates": {
+                k: {"file": v["file"], "box": [int(x) for x in v.get("box", [0,0,0,0])]}
+                for k, v in self.index.items()
+            },
+        }
         with (self.directory / "index.json").open("w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")
