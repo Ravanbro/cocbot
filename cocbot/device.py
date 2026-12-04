@@ -104,19 +104,26 @@ class RishDevice(BaseDevice):
 
     def shell(self, command: str, timeout: int | None = None) -> ShellResult:
         binary = self.cfg.get("rish", "rish")
-        try:
-            proc = subprocess.run(
-                [binary, "-c", command],
-                capture_output=True,
-                timeout=timeout or self.timeout,
-            )
-        except FileNotFoundError as exc:
-            raise DeviceError(f"rish not found: {exc}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise DeviceError(
-                "rish timed out. Shizuku is likely asleep: disable battery "
-                "optimization for OpenCode and Shizuku, then reconnect."
-            ) from exc
+        # Shizuku wakes up slowly; retry screencap only, since input commands
+        # must never be sent twice.
+        for attempt in range(2):
+            try:
+                proc = subprocess.run(
+                    [binary, "-c", command],
+                    capture_output=True,
+                    timeout=timeout or self.timeout,
+                )
+                break
+            except FileNotFoundError as exc:
+                raise DeviceError(f"rish not found: {exc}") from exc
+            except subprocess.TimeoutExpired as exc:
+                if command.startswith("screencap") and not attempt:
+                    time.sleep(1.0)
+                    continue
+                raise DeviceError(
+                    "rish timed out. Shizuku is likely asleep: disable battery "
+                    "optimization for OpenCode and Shizuku, then reconnect."
+                ) from exc
         out = proc.stdout.decode("utf-8", "replace")
         err = proc.stderr.decode("utf-8", "replace")
         if "Shizuku" in out + err and ("timeout" in (out + err).lower() or "blocked" in (out + err).lower()):

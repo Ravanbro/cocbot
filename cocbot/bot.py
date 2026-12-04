@@ -38,6 +38,7 @@ OPTIONAL = [
     "next_button",
     "reload",
     "maintenance",
+    "try_again",
     "troop_slot",
     "army_icon",
     "quick_train",
@@ -71,6 +72,7 @@ class Bot:
         self.fail_dir = config_mod.LOG_DIR / "fail"
         self.fail_dir.mkdir(parents=True, exist_ok=True)
         self.width = self.height = 0
+        self.blank_steps = 0
         self.started_at = time.time()
         self.stats: dict = {
             "attacks": 0,
@@ -185,12 +187,18 @@ class Bot:
         start = time.time()
         self.deploy()
         max_seconds = float(self.cfg["farm"].get("battle_max_seconds", 210))
-        result = self.wait_for(["return_home"], timeout=max_seconds, interval=1.5)
+        # CoC returns straight to the home screen on this build, so the home
+        # button is just as good an end marker as a result screen.
+        result = self.wait_for(
+            ["return_home", "attack_button"], timeout=max_seconds, interval=1.5
+        )
         if not result:
             log.warning("battle did not end in %.0fs, surrendering", max_seconds)
             self.surrender()
-            result = self.wait_for(["return_home"], timeout=30, interval=1.0)
-        if result:
+            result = self.wait_for(
+                ["return_home", "attack_button"], timeout=20, interval=1.0
+            )
+        if result and result.name == "return_home":
             self.tap_match(result)
             self.pause_random(1.2, 2.4)
         self.attacks += 1
@@ -205,11 +213,12 @@ class Bot:
         repeats = int(farm.get("troop_repeat", 4))
         sides = farm.get("deploy_sides", 2)
 
+        self.wait_battle_start()
         slot = self.find(["troop_slot"])
         if slot:
             self.tap_match(slot)
         else:
-            self.tap_frac(0.13, 0.93)
+            self.tap_frac(0.18, 0.93)
         self.pause_random(0.3, 0.7)
 
         edges = self.loot_edges(int(sides))
@@ -221,9 +230,18 @@ class Bot:
                     self.pause_random(0.12, 0.35)
             # Battle can end mid-deploy (army wiped); stop tapping the map then.
             self.shot()
-            if self.find(["return_home"]):
+            if self.find(["return_home", "attack_button"]):
                 return
             self.pause_random(0.4, 0.9)
+
+    def wait_battle_start(self, timeout: float = 45.0) -> None:
+        """The scouting screen counts down and ignores troop taps."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.find(["next_button"]):
+                return
+            self.pause(1.0)
+            self.shot()
 
     def army_ready(self) -> bool:
         """True when the army screen shows a full army (or can't be read)."""
@@ -264,7 +282,7 @@ class Bot:
             return
         self.tap_match(flag)
         self.pause_random(0.8, 1.4)
-        confirm = self.wait_for(["surrender_confirm"], timeout=10)
+        confirm = self.wait_for(["surrender_confirm"], timeout=4)
         if confirm:
             self.tap_match(confirm)
             self.pause_random(1.0, 1.8)
@@ -307,6 +325,38 @@ class Bot:
         """Detect the current screen and do the matching action."""
         self.shot()
 
+        # Black frame = cold start splash, screen off, or CoC's own
+        # "disconnected due to inactivity" dialog (which screencap renders as
+        # pure black). Wake and wait, and reload the game if it stays black:
+        # a stuck dialog never turns into a known screen on its own.
+        if int(self.screen.max()) < 25:
+            self.blank_steps += 1
+            log.debug("blank frame %d (loading, screen off or disconnect dialog)", self.blank_steps)
+            self.keep_awake()
+            if self.blank_steps % 6 == 0:
+                log.info("screen still blank, reloading game")
+                self.open_game()
+            self.pause(5.0)
+            return "blank"
+        self.blank_steps = 0
+
+        # Server disconnect modal freezes the battle behind it; every tap hits
+        # the dialog instead. Tap through it before reading the screen.
+        retry = self.find(["try_again"])
+        if retry:
+            log.info("connection lost, tapping Try again")
+            self.tap_match(retry)
+            self.pause_random(2.0, 3.0)
+            return "retry"
+
+        # CoC is always landscape. A portrait frame means the game lost the
+        # foreground (launcher, dialog, other app): taps would go nowhere.
+        if self.device.name != "fake" and self.height > self.width:
+            log.warning("game not in foreground (portrait frame), restarting")
+            self.open_game()
+            self.pause_random(3.0, 5.0)
+            return "restart"
+
         match = self.find(["return_home"])
         if match:
             self.tap_match(match)
@@ -314,11 +364,27 @@ class Bot:
             self.unknown_steps = 0
             return "return_home"
 
+        match = self.find(["attack_button"])
+        if match:
+            self.tap_match(match)
+            if not self.wait_for(["find_match"], timeout=12):
+                log.warning("attack menu did not open")
+            self.unknown_steps = 0
+            return "attack_button"
+
         match = self.find(["end_battle"])
         if match:
             self.unknown_steps = 0
             self.do_attack(match)
             return "attack"
+
+        # A battle left running (crash, timeout, manual mess) shows a
+        # different button: SURRENDER. End it instead of calling it unknown.
+        match = self.find(["surrender"])
+        if match:
+            self.surrender()
+            self.unknown_steps = 0
+            return "surrender"
 
         match = self.find(["attack_now"])
         if match:
@@ -339,14 +405,6 @@ class Bot:
             self.pause_random(1.5, 3.0)
             self.unknown_steps = 0
             return "find_match"
-
-        match = self.find(["attack_button"])
-        if match:
-            self.tap_match(match)
-            if not self.wait_for(["find_match"], timeout=12):
-                log.warning("attack menu did not open")
-            self.unknown_steps = 0
-            return "attack_button"
 
         if self.dismiss_dialog():
             self.unknown_steps = 0
@@ -428,9 +486,22 @@ class Bot:
                     self.attacks_since_break = 0
                     self.take_break(break_range)
         finally:
+            self.finish_battle()
             self.write_stats()
 
         return self.stats
+
+    def finish_battle(self) -> None:
+        """A run must not end with a battle running: it would count as unknown."""
+        try:
+            self.shot()
+            if self.find(["attack_button"]):
+                return
+            if self.find(["surrender", "end_battle"]):
+                log.info("ending battle before exit")
+                self.surrender()
+        except Exception as exc:  # device hiccup while shutting down
+            log.debug("finish_battle skipped: %s", exc)
 
     def take_break(self, break_range) -> None:
         values = list(break_range) + [10, 20]

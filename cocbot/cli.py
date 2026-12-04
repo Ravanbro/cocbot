@@ -148,11 +148,15 @@ def cmd_run(args) -> int:
 
 
 def _detect_label(bot: Bot) -> str:
+    # Order matters: end_battle also matches the home screen, so check
+    # attack_button first (same order as Bot.step).
     for name, label in (
         ("return_home", "result"),
-        ("end_battle", "battle"),
-        ("find_match", "attack_menu"),
         ("attack_button", "home"),
+        ("end_battle", "battle"),
+        ("surrender", "battle"),
+        ("attack_now", "army"),
+        ("find_match", "attack_menu"),
     ):
         match = bot.find([name])
         if match:
