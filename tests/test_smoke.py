@@ -168,7 +168,25 @@ def main() -> int:
     assert match is not None, "scaled match failed"
     assert 0.9 <= match.score, f"scaled score too low: {match.score:.3f}"
 
-    print(f"PASS attacks={stats['attacks']} taps={len(device.taps)} scaled_score={match.score:.3f}")
+    # Reward chest overlay: tap chest, then Skip.
+    chest_bg = frame((60, 75, 90), 9, [])
+    cv2.rectangle(chest_bg, (200, 700), (500, 940), (40, 120, 220), -1)
+    cv2.circle(chest_bg, (350, 810), 60, (230, 200, 60), -1)
+    cv2.rectangle(chest_bg, (560, 1100), (680, 1160), (25, 25, 25), -1)
+    cv2.putText(chest_bg, "Skip", (580, 1145), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    templates.save("chest", chest_bg[700:940, 200:500], W, [200, 700, 300, 240])
+    templates.save("skip_button", chest_bg[1100:1160, 560:680], W, [560, 1100, 120, 60])
+
+    chest_frames = dict(frames, chest=chest_bg)
+    chest_device = ScriptDevice(cfg, chest_frames)
+    chest_device.frame = "chest"
+    chest_bot = Bot(cfg, device=chest_device, templates=templates)
+    chest_bot.pause = lambda *_: None
+    assert chest_bot.step() == "chest", "chest screen not handled"
+    assert any(near(tap, (350, 820), 30) for tap in chest_device.taps), "chest not tapped"
+    assert any(near(tap, (620, 1130), 20) for tap in chest_device.taps), "skip not tapped"
+
+    print(f"PASS attacks={stats['attacks']} taps={len(device.taps)} scaled_score={match.score:.3f} chest=ok")
     return 0
 
 
