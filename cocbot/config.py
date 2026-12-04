@@ -35,8 +35,9 @@ DEFAULTS = {
         "break_minutes": [8, 20],
         "battle_max_seconds": 210,
         "deploy_columns": 7,
-        "deploy_band": [0.62, 0.94],
+        "deploy_sides": 2,
         "troop_repeat": 4,
+        "require_full_army": True,
         "train_each_attack": True,
     },
     "safety": {

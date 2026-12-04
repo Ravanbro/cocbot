@@ -199,11 +199,11 @@ class Bot:
         log.info("attack #%d finished in %.0fs", self.attacks, time.time() - start)
 
     def deploy(self) -> None:
-        """Tap a troop card, then scatter taps along the chosen edge."""
+        """Tap a troop card, then scatter taps along the two loot-richest edges."""
         farm = self.cfg["farm"]
-        band = farm.get("deploy_band", [0.62, 0.94])
         columns = int(farm.get("deploy_columns", 7))
         repeats = int(farm.get("troop_repeat", 4))
+        sides = farm.get("deploy_sides", 2)
 
         slot = self.find(["troop_slot"])
         if slot:
@@ -212,17 +212,51 @@ class Bot:
             self.tap_frac(0.13, 0.93)
         self.pause_random(0.3, 0.7)
 
+        edges = self.loot_edges(int(sides))
+        log.info("deploying on loot edges: %s", ", ".join(edges))
         for _ in range(repeats):
-            for column in range(columns):
-                fx = (column + 0.5) / columns + random.uniform(-0.03, 0.03)
-                fy = random.uniform(band[0], band[1])
-                self.tap_frac(fx, fy)
-                self.pause_random(0.12, 0.35)
+            for edge in edges:
+                for fx, fy in self._edge_points(edge, columns):
+                    self.tap_frac(fx, fy)
+                    self.pause_random(0.12, 0.35)
             # Battle can end mid-deploy (army wiped); stop tapping the map then.
             self.shot()
             if self.find(["return_home"]):
                 return
             self.pause_random(0.4, 0.9)
+
+    def army_ready(self) -> bool:
+        """True when the army screen shows a full army (or can't be read)."""
+        if not self.cfg["farm"].get("require_full_army", True):
+            return True
+        full = vision.army_full(self.screen)
+        if full is False:
+            log.info("army not full, waiting for training")
+            self.pause_random(20.0, 35.0)
+            self.shot()
+            return vision.army_full(self.screen) is not False
+        return True
+
+    def loot_edges(self, count: int = 2) -> list[str]:
+        """Return the screen edges with the most loot storage, richest first."""
+        self.shot()
+        return vision.top_loot_sides(self.screen, count)
+
+    @staticmethod
+    def _edge_points(edge: str, columns: int) -> list[tuple[float, float]]:
+        """Fixed fractions along one screen edge, ordered along the base."""
+        points = []
+        for column in range(columns):
+            t = (column + 0.5) / columns
+            if edge == "left":
+                points.append((0.04, 0.28 + 0.54 * t))
+            elif edge == "right":
+                points.append((0.96, 0.28 + 0.54 * t))
+            elif edge == "top":
+                points.append((0.15 + 0.70 * t, 0.15))
+            else:  # bottom
+                points.append((0.15 + 0.70 * t, 0.80))
+        return points
 
     def surrender(self) -> None:
         flag = self.find(["surrender", "end_battle"])
@@ -288,6 +322,8 @@ class Bot:
 
         match = self.find(["attack_now"])
         if match:
+            if not self.army_ready():
+                return "waiting_army"
             self.tap_match(match)
             self.pause_random(1.5, 3.0)
             battle = self.wait_for(["end_battle"], timeout=45, interval=1.0)

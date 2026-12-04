@@ -147,7 +147,7 @@ def main() -> int:
         {"jitter_px": 0, "delay_scale": 0.0, "screenshot_interval": 0.0,
          "max_unknown_steps": 100}
     )
-    cfg["farm"].update({"attacks_before_break": 0, "battle_max_seconds": 15, "deploy_band": [0.30, 0.45]})
+    cfg["farm"].update({"attacks_before_break": 0, "battle_max_seconds": 15, "deploy_band": [0.30, 0.45], "require_full_army": False})
     cfg["vision"]["threshold"] = 0.95
 
     device = ScriptDevice(cfg, frames)

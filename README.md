@@ -171,8 +171,9 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
     "break_minutes": [8, 20],
     "battle_max_seconds": 210,
     "deploy_columns": 7,
-    "deploy_band": [0.62, 0.94],
+    "deploy_sides": 2,
     "troop_repeat": 4,
+    "require_full_army": true,
     "train_each_attack": true
   },
   "safety": {
@@ -185,9 +186,12 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
 }
 ```
 
-- `deploy_band` is the vertical slice (0 = top) where troops are dropped.
+- `deploy_sides` is how many loot-richest edges to attack from (2 = the two
+  sides with the most gold/elixir storage). Troops are spread along those edges.
 - `troop_repeat` × `deploy_columns` = taps per attack; lower it if you run out
   of troops early, raise it for big armies.
+- `require_full_army` makes the bot wait on the army screen until the troop and
+  spell counters read full before it starts a battle (army-full check uses OCR).
 - `threshold` lower = more matches but more false positives. 0.86 is a good
   start; go to 0.90 on a 1440p screen.
 - `delay_scale: 2` makes everything twice as slow and less mechanical.

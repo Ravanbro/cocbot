@@ -295,6 +295,123 @@ def hex_to_bgr(value: str) -> tuple[int, int, int]:  # pragma: no cover - helper
     return b, g, r
 
 
+# Loot-storage colours in HSV (OpenCV ranges: H 0-179, S/V 0-255).
+# Tight ranges so grass (hue 35-40) and terrain do not match.
+LOOT_HSV = [
+    (np.array([16, 170, 180]), np.array([30, 255, 255])),    # gold
+    (np.array([145, 130, 130]), np.array([172, 255, 255])),  # elixir (magenta/pink)
+]
+
+# Storage-sized blobs only; smaller matches are decorations or texture.
+_MIN_LOOT_AREA = 1200
+
+
+def loot_side_scores(screen: np.ndarray) -> dict[str, float]:
+    """Score loot storage toward each edge of the base area.
+
+    Each storage-sized gold/elixir blob counts once, assigned to the side its
+    centre is closest to (left/right/top/bottom of the base). Bigger blobs
+    score higher. The HUD bars and troop tray are excluded from the ROI.
+
+    shortcut: colour+size heuristic, not object detection. It can miss a
+    storage whose colour is dimmed by shadow or a shield, and grass/terrain
+    hues must stay out of the two HSV ranges. Upgrade to a trained detector
+    if it picks the wrong side on real bases.
+    """
+    import cv2
+
+    h, w = screen.shape[:2]
+    x0, x1 = int(0.05 * w), int(0.95 * w)
+    y0, y1 = int(0.10 * h), int(0.78 * h)
+    roi = screen[y0:y1, x0:x1]
+    if roi.size == 0:
+        return {"left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0}
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for low, high in LOOT_HSV:
+        mask |= cv2.inRange(hsv, low, high)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    n, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+    rh, rw = mask.shape
+    scores = {"left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0}
+    for i in range(1, n):
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        if area < _MIN_LOOT_AREA:
+            continue
+        cx, cy = centroids[i]
+        # Assign to the nearest edge by distance from the blob centre.
+        distances = {
+            "left": cx,
+            "right": rw - cx,
+            "top": cy,
+            "bottom": rh - cy,
+        }
+        side = min(distances, key=distances.get)
+        scores[side] += area
+    return scores
+
+
+def top_loot_sides(screen: np.ndarray, count: int = 2) -> list[str]:
+    """Return the `count` edges with the most loot, richest first."""
+    scores = loot_side_scores(screen)
+    if not any(scores.values()):
+        # No storages visible: fall back to the two wide horizontal sides.
+        return ["left", "right"][: max(1, count)]
+    order = sorted(scores, key=scores.get, reverse=True)
+    return order[: max(1, count)]
+
+
+def read_capacity(screen: np.ndarray) -> list[tuple[int, int]]:
+    """OCR the army screen and return every `used/max` pair found.
+
+    Returns an empty list when tesseract is unavailable or nothing parses.
+    """
+    import os
+    import re
+    import subprocess
+    import tempfile
+
+    binary = os.environ.get("TESSERACT", "tesseract")
+    tessdata = os.environ.get(
+        "TESSDATA_PREFIX", "/data/user/0/com.oc.ide/files/usr/share/tessdata"
+    )
+    path = Path(tempfile.mkstemp(suffix=".png")[1])
+    try:
+        if not imwrite(path, screen):
+            return []
+        env = dict(os.environ, TESSDATA_PREFIX=tessdata)
+        proc = subprocess.run(
+            [binary, str(path), "stdout", "--psm", "11"],
+            capture_output=True,
+            timeout=25,
+            env=env,
+        )
+        text = proc.stdout.decode("utf-8", "replace")
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return []
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    pairs = []
+    for used, cap in re.findall(r"(\d+)\s*/\s*(\d+)", text):
+        pairs.append((int(used), int(cap)))
+    return pairs
+
+
+def army_full(screen: np.ndarray) -> bool | None:
+    """True if every OCR'd `used/max` pair is full, None if unreadable."""
+    # Ignore tiny counters (gems, levels): only army-scale capacities count.
+    pairs = [p for p in read_capacity(screen) if p[1] >= 10]
+    if not pairs:
+        return None
+    return all(used >= cap for used, cap in pairs)
+
+
+
+
 def clamp(value: int, low: int, high: int) -> int:
     return int(max(low, min(int(value), high)))
 
