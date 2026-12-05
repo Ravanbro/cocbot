@@ -22,7 +22,11 @@ Automated:
 - Find a match, deploy a full army along the map edge, wait for the result.
 - Surrender when a battle runs past the time limit.
 - Return home, dismiss dialogs, restart the game after an unknown screen.
-- Quick-train a saved army (if you calibrate those two buttons).
+- Fill the army from a Cookbook recipe (if you calibrate those two buttons).
+- Auto-upgrade on a strategic-rush priority list: offence, heroes and Town Hall
+  first, never walls or defences, never gems (`upgrade` in `config.json`).
+- Finish a placement/move screen: drop the building and tap the green tick
+  (`placement` in `config.json`).
 - Randomised taps/delays, attack breaks, stats in `logs/stats.json`.
 - Keep the screen on so screenshots stay valid.
 
@@ -30,7 +34,7 @@ Not automated (by design, these need the macro system or manual play):
 
 - Skipping bases by loot value (needs OCR of the loot numbers).
 - Collecting from resource collectors / requesting clan troops.
-- Wall upgrades and Town Hall upgrade decisions.
+- Wall upgrades, and defences unless you set `upgrade.allow_defense: true`.
 
 TH1 → "max TH" is a progression, not one button: the bot farms loot forever,
 you spend it. `macros/` lets you record your preferred upgrade flow once;
@@ -54,10 +58,12 @@ you spend it. `macros/` lets you record your preferred upgrade flow once;
 Install dependencies once:
 
 ```bash
-pkg install python python-numpy python-pillow opencv-python android-tools
+pkg install python python-numpy python-pillow opencv-python android-tools tesseract
 ```
 
-`android-tools` is only needed for the adb backend.
+`android-tools` is only needed for the adb backend. `tesseract` powers the
+army-full check and the upgrade priority list; without it those two checks are
+skipped (with a one-time warning) instead of blocking the run.
 
 ---
 
@@ -89,14 +95,20 @@ bot refuses to run without it).
 |---|---|
 | `attack_button` * | main village, bottom-left crossed swords |
 | `find_match` * | attack menu, big green button |
+| `attack_now` * | army screen, big Attack button |
 | `end_battle` * | in battle, top-right flag/end icon (must be visible during battle) |
-| `return_home` * | battle result screen button |
 | `surrender` * | in battle, end-battle button used for the timeout path |
 | `surrender_confirm` * | confirmation dialog of that button |
 | `ok_button` * | generic OK/Retry button in connection dialogs |
-| `troop_slot` | first troop card in the battle bar (optional; falls back to a fixed position) |
-| `army_icon` | home screen Army button (for quick-train) |
-| `quick_train` | Army Overview "Quick Train" button |
+| `return_home` | battle result screen button (optional; the bot also detects `attack_button`) |
+| `troop_slot` | first troop card in the battle bar (falls back to a fixed position) |
+| `chest`, `skip_button` | reward-chest overlay and its bottom-right Skip button |
+| `try_again` | "connection lost" retry button |
+| `cookbook_tab`, `use_button` | Army Overview: Cookbook tab + Use button (training) |
+| `build_button`, `rec_panel`, `suggested_row` | home: Build menu, Recommended panel, first suggested row |
+| `upgrade_button`, `confirm_button` | suggested upgrade: Upgrade + confirm |
+| `gem_button`, `gem_icon`, `gold_icon` | cost guards: only gold upgrades are confirmed |
+| `move`, `place_confirm`, `place_cancel` | placement: enter move mode, green tick, cancel |
 | `close_x` | X/close button used to leave overlays |
 | `next_button`, `reload`, `maintenance`, `builder_icon` | optional extras |
 
@@ -182,6 +194,27 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
     "screenshot_interval": 0.35,
     "jitter_px": 5,
     "delay_scale": 1.0
+  },
+  "upgrade": {
+    "enabled": true,
+    "dry_run": false,
+    "strategy": "rush",
+    "allow_defense": false,
+    "attempt_every_attacks": 4,
+    "max_per_run": 2,
+    "priority": [
+      "army camp", "laboratory", "dark barracks", "barracks",
+      "spell factory", "clan castle", "archer queen",
+      "barbarian king", "town hall"
+    ]
+  },
+  "placement": {
+    "enabled": true,
+    "move": "move",
+    "confirm": "place_confirm",
+    "cancel": "place_cancel",
+    "target": [0.5, 0.62],
+    "attempts_per_run": 3
   }
 }
 ```
@@ -195,13 +228,20 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
 - `threshold` lower = more matches but more false positives. 0.86 is a good
   start; go to 0.90 on a 1440p screen.
 - `delay_scale: 2` makes everything twice as slow and less mechanical.
+- `upgrade.strategy: "rush"` keeps builders on the `priority` list only. If
+  OCR sees no priority item it does nothing that cycle rather than upgrading a
+  defence; set `allow_defense: true` to allow the game's first suggestion instead.
+  `dry_run: true` logs the choice without confirming, useful for a first run.
+- `placement.target` is where a building is dropped on the base, as fractions of
+  the screen. Run `cocbot place` once to test it, then it also happens inside the
+  farming loop whenever a placement screen appears.
 
 ---
 
 ## 6. Macros (upgrades, collecting, donations)
 
 A macro is a list of steps replayed against the live screen. `steps` support
-`tap`, `tap_frac`, `wait`, `sleep`, `key`, `repeat`, `if`.
+`tap`, `tap_frac`, `wait`, `sleep`, `key`, `repeat`, `if`, `place`.
 
 ```json
 {

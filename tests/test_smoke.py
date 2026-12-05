@@ -31,6 +31,8 @@ BUTTONS = {
     "surrender_confirm": (250, 600, 220, 100),
     "return_home": (230, 180, 260, 120),
     "ok_button": (270, 40, 180, 100),
+    "move": (560, 640, 140, 110),
+    "place_confirm": (560, 1080, 140, 110),
 }
 
 
@@ -70,6 +72,8 @@ def build_frames() -> dict[str, np.ndarray]:
         "army": frame((45, 70, 55), 5, ["attack_now"]),
         "battle": frame((70, 55, 30), 3, ["end_battle", "surrender", "surrender_confirm"]),
         "result": frame((25, 25, 25), 4, ["return_home", "ok_button"]),
+        "home_move": frame((52, 84, 40), 6, ["move"]),
+        "place": frame((44, 46, 88), 7, ["place_confirm"]),
     }
 
 
@@ -119,6 +123,20 @@ def center(key: str) -> tuple[int, int]:
     return x + w // 2, y + h // 2
 
 
+class PlaceDevice(FakeDevice):
+    """Home with a Move button that opens placement mode."""
+
+    def __init__(self, cfg, frames):
+        super().__init__(cfg, frames)
+        self.frame = "home_move"
+
+    def on_tap(self, x: int, y: int) -> None:
+        if self.frame == "home_move" and hit(x, y, "move"):
+            self.frame = "place"
+        elif self.frame == "place" and hit(x, y, "place_confirm"):
+            self.frame = "home_move"
+
+
 def calibrate_templates(directory: Path, frames: dict[str, np.ndarray]) -> TemplateSet:
     templates = TemplateSet(directory)
     for name, source in (
@@ -130,6 +148,8 @@ def calibrate_templates(directory: Path, frames: dict[str, np.ndarray]) -> Templ
         ("surrender_confirm", "battle"),
         ("return_home", "result"),
         ("ok_button", "result"),
+        ("move", "home_move"),
+        ("place_confirm", "place"),
     ):
         x, y, w, h = BUTTONS[name]
         crop = frames[source][y : y + h, x : x + w]
@@ -147,7 +167,7 @@ def main() -> int:
         {"jitter_px": 0, "delay_scale": 0.0, "screenshot_interval": 0.0,
          "max_unknown_steps": 100}
     )
-    cfg["farm"].update({"attacks_before_break": 0, "battle_max_seconds": 15, "deploy_band": [0.30, 0.45], "require_full_army": False})
+    cfg["farm"].update({"attacks_before_break": 0, "battle_max_seconds": 15, "require_full_army": False})
     cfg["vision"]["threshold"] = 0.95
 
     device = ScriptDevice(cfg, frames)
@@ -186,7 +206,33 @@ def main() -> int:
     assert any(near(tap, (350, 820), 30) for tap in chest_device.taps), "chest not tapped"
     assert any(near(tap, (620, 1130), 20) for tap in chest_device.taps), "skip not tapped"
 
-    print(f"PASS attacks={stats['attacks']} taps={len(device.taps)} scaled_score={match.score:.3f} chest=ok")
+    # Placement: enter move mode, drop at the target, confirm.
+    pcfg = config_mod.load()
+    pcfg["vision"]["threshold"] = 0.95
+    pcfg["placement"].update({"enabled": True, "target": [0.5, 0.62]})
+    pcfg["safety"].update(
+        {"jitter_px": 0, "delay_scale": 0.0, "screenshot_interval": 0.0}
+    )
+    pdev = PlaceDevice(pcfg, frames)
+    pbot = Bot(pcfg, device=pdev, templates=templates)
+    pbot.pause = lambda *_: None
+    assert pbot.place_building(), "placement not performed"
+    assert any(near(t, center("move")) for t in pdev.taps), "move not tapped"
+    assert any(near(t, center("place_confirm")) for t in pdev.taps), "confirm not tapped"
+
+    # Reactive placement: step() finishes an already-open placement screen.
+    pdev.frame = "place"
+    assert pbot.step() == "place", "placement screen not handled"
+
+    # Strategic rush: no defence fallback when the priority list has no match.
+    pbot.shot()
+    pbot.cfg["upgrade"].update({"allow_defense": False, "priority": ["army camp"]})
+    assert pbot.pick_upgrade_row() is None, "rush fell back to a defence"
+
+    print(
+        f"PASS attacks={stats['attacks']} taps={len(device.taps)} "
+        f"scaled_score={match.score:.3f} chest=ok placement=ok rush=ok"
+    )
     return 0
 
 

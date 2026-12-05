@@ -194,6 +194,23 @@ def cmd_macro(args) -> int:
     return 0
 
 
+def cmd_place(args) -> int:
+    cfg = config_mod.load()
+    bot = Bot(cfg, dry_run=args.dry_run)
+    try:
+        bot.attach()
+        bot.shot()
+        ok = bot.place_building()
+    except (BotStuck, DeviceError) as exc:
+        print(f"placement failed: {exc}")
+        return 2
+    if not ok:
+        print("nothing to place (set placement.enabled and calibrate move/place_confirm)")
+        return 1
+    print("placement: done")
+    return 0
+
+
 def cmd_pair(args) -> int:
     """Pair/connect adb to this same phone (no PC): wireless debugging."""
     import shutil
@@ -303,6 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_macro)
+
+    p = sub.add_parser("place", help="place/move a building (needs placement templates)")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_place)
 
     return parser
 

@@ -8,6 +8,7 @@ ratio and roughly works across aspect ratios too.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,9 @@ from pathlib import Path
 import numpy as np
 
 from .config import TEMPLATE_DIR
+
+log = logging.getLogger("cocbot")
+_ocr_warned = False
 
 INDEX_PATH = TEMPLATE_DIR / "index.json"
 
@@ -362,13 +366,9 @@ def top_loot_sides(screen: np.ndarray, count: int = 2) -> list[str]:
     return order[: max(1, count)]
 
 
-def read_capacity(screen: np.ndarray) -> list[tuple[int, int]]:
-    """OCR the army screen and return every `used/max` pair found.
-
-    Returns an empty list when tesseract is unavailable or nothing parses.
-    """
+def ocr_text(image: np.ndarray, psm: str = "11", extra: tuple[str, ...] = ()) -> str:
+    """Run tesseract on an image, returning '' when it is unavailable."""
     import os
-    import re
     import subprocess
     import tempfile
 
@@ -378,23 +378,69 @@ def read_capacity(screen: np.ndarray) -> list[tuple[int, int]]:
     )
     path = Path(tempfile.mkstemp(suffix=".png")[1])
     try:
-        if not imwrite(path, screen):
-            return []
+        if not imwrite(path, image):
+            return ""
         env = dict(os.environ, TESSDATA_PREFIX=tessdata)
         proc = subprocess.run(
-            [binary, str(path), "stdout", "--psm", "11"],
+            [binary, str(path), "stdout", "--psm", psm, *extra],
             capture_output=True,
             timeout=25,
             env=env,
         )
-        text = proc.stdout.decode("utf-8", "replace")
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return []
+        return proc.stdout.decode("utf-8", "replace")
+    except FileNotFoundError:
+        global _ocr_warned
+        if not _ocr_warned:
+            _ocr_warned = True
+            log.warning(
+                "tesseract not found: OCR features (army-full check, upgrade "
+                "priority) are disabled until it is installed"
+            )
+        return ""
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
     finally:
         try:
             path.unlink()
         except OSError:
             pass
+
+
+def ocr_lines(image: np.ndarray, psm: str = "6") -> list[tuple[str, int]]:
+    """OCR text lines with their vertical center, top to bottom."""
+    import csv
+    import io
+
+    raw = ocr_text(image, psm, ("tsv",))
+    lines: dict[str, dict] = {}
+    for row in csv.DictReader(io.StringIO(raw), delimiter="\t"):
+        if row.get("level") != "5":
+            continue
+        word = (row.get("text") or "").strip()
+        if not word:
+            continue
+        key = row["block_num"] + ":" + row["par_num"] + ":" + row["line_num"]
+        entry = lines.setdefault(key, {"words": [], "top": 1e9, "bottom": 0})
+        entry["words"].append(word)
+        top = int(row["top"])
+        entry["top"] = min(entry["top"], top)
+        entry["bottom"] = max(entry["bottom"], top + int(row["height"]))
+    out = []
+    for entry in lines.values():
+        out.append((" ".join(entry["words"]), (entry["top"] + entry["bottom"]) // 2))
+    out.sort(key=lambda item: item[1])
+    return out
+
+
+
+def read_capacity(screen: np.ndarray) -> list[tuple[int, int]]:
+    """OCR the army screen and return every `used/max` pair found.
+
+    Returns an empty list when tesseract is unavailable or nothing parses.
+    """
+    import re
+
+    text = ocr_text(screen)
     pairs = []
     for used, cap in re.findall(r"(\d+)\s*/\s*(\d+)", text):
         pairs.append((int(used), int(cap)))

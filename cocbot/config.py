@@ -49,7 +49,33 @@ DEFAULTS = {
     },
     "upgrade": {
         "enabled": False,
+        "dry_run": True,
+        # Strategic rush: offence, heroes and Town Hall only; never defence.
+        "strategy": "rush",
+        "allow_defense": False,
         "attempt_every_attacks": 4,
+        "max_per_run": 2,
+        "priority": [
+            "army camp",
+            "laboratory",
+            "dark barracks",
+            "barracks",
+            "spell factory",
+            "clan castle",
+            "archer queen",
+            "barbarian king",
+            "town hall",
+        ],
+    },
+    "placement": {
+        "enabled": False,
+        # Template that opens move/placement mode, and the green confirm tick.
+        "move": "move",
+        "confirm": "place_confirm",
+        "cancel": "place_cancel",
+        # Where to drop the building on the base (fractions of the screen).
+        "target": [0.5, 0.62],
+        "attempts_per_run": 3,
     },
 }
 

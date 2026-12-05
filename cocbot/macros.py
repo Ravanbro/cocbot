@@ -70,6 +70,9 @@ def _step(bot: Bot, step: dict, dry: bool) -> None:
     elif "if" in step:
         match = bot.find([step["if"]])
         run(bot, step.get("then", []) if match else step.get("else", []), dry)
+    elif "place" in step:
+        if not bot.place_building():
+            raise MacroError("nothing to place (templates missing or not in move mode)")
     else:
         raise MacroError(f"unknown step: {sorted(step)}")
 

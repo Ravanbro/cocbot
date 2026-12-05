@@ -7,7 +7,7 @@ export PATH="$PREFIX/bin:$HOME/runtime/bin:$PATH"
 PROJECT="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT"
 
-pkg install -y python python-numpy python-pillow opencv-python android-tools
+pkg install -y python python-numpy python-pillow opencv-python android-tools tesseract
 
 # /sdcard is mounted noexec, so the launcher must live in $PREFIX/bin.
 cat > "$PREFIX/bin/cocbot" <<EOF

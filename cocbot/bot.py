@@ -27,7 +27,6 @@ REQUIRED = [
     "find_match",
     "attack_now",
     "end_battle",
-    "return_home",
     "surrender",
     "surrender_confirm",
     "ok_button",
@@ -43,9 +42,21 @@ OPTIONAL = [
     "chest",
     "troop_slot",
     "army_icon",
-    "quick_train",
+    "cookbook_tab",
+    "use_button",
+    "build_button",
+    "rec_panel",
+    "suggested_row",
+    "upgrade_button",
+    "confirm_button",
+    "gem_button",
+    "gem_icon",
+    "gold_icon",
     "close_x",
     "builder_icon",
+    "move",
+    "place_confirm",
+    "place_cancel",
 ]
 
 
@@ -75,6 +86,9 @@ class Bot:
         self.fail_dir.mkdir(parents=True, exist_ok=True)
         self.width = self.height = 0
         self.blank_steps = 0
+        self.upgrades_done = 0
+        self.placements_done = 0
+        self.last_train = 0.0
         self.started_at = time.time()
         self.stats: dict = {
             "attacks": 0,
@@ -290,31 +304,221 @@ class Bot:
             self.pause_random(1.0, 1.8)
 
     def train(self) -> bool:
-        """Quick-train a saved army if the templates for it are calibrated."""
-        if not (self.templates.has("army_icon") and self.templates.has("quick_train")):
+        """Fill the army from the first Cookbook recipe: elixir only, no gems."""
+        if not (self.templates.has("cookbook_tab") and self.templates.has("use_button")):
             return False
+        tab = self.find(["cookbook_tab"])
+        if not tab:
+            return False
+        self.tap_match(tab)
+        self.pause_random(1.0, 1.8)
         self.shot()
-        army = self.find(["army_icon"])
-        if not army:
+        use = self.find(["use_button"])
+        if not use:
+            log.info("no cookbook recipe to use")
             return False
-        self.tap_match(army)
-        self.pause_random(1.0, 2.0)
-        quick = self.wait_for(["quick_train"], timeout=8)
-        if not quick:
-            self.close_overlay()
-            return False
-        self.tap_match(quick)
-        self.pause_random(0.8, 1.6)
-        close = self.find(["close_x"])
-        if close:
-            self.tap_match(close)
-        else:
-            self.device.key("KEYCODE_BACK")
-        self.pause_random(1.0, 2.0)
-        log.info("army queued")
+        self.tap_match(use)
+        log.info("training army from cookbook recipe")
+        self.pause_random(1.5, 2.5)
+        self.shot()
+        ok = self.find(["ok_button"])
+        if ok:
+            self.tap_match(ok)
+            self.pause_random(0.8, 1.5)
+        self.close_overlay()
         return True
 
+    def pick_upgrade_row(self) -> Match | None:
+        """Pick the suggested row that best fits the strategic priority list.
+
+        Strategic rush: only offence, heroes and the Town Hall are upgraded
+        (the order is `upgrade.priority`). Defences and walls are left alone
+        unless `upgrade.allow_defense` is set. When OCR is unavailable or no
+        priority row is visible the game's own first suggestion is used only
+        for non-rush (allow_defense) setups.
+        """
+        up = self.cfg.get("upgrade", {})
+        priority = [str(k).lower() for k in up.get("priority", [])]
+        allow_defense = bool(up.get("allow_defense", False))
+        if priority and self.screen is not None:
+            height, width = self.screen.shape[:2]
+            # Suggested-upgrades panel sits on the right edge of the base view.
+            # Fractions keep this working at any resolution (the calibration
+            # screenshots are 2340x1080, not every phone).
+            x0, x1 = int(0.70 * width), int(0.99 * width)
+            y0 = int(0.14 * height)
+            panel = self.screen[y0:height, x0:x1]
+            lines = vision.ocr_lines(panel)
+            best = None
+            best_rank = len(priority)
+            for text, cy in lines:
+                low = text.lower().replace(" ", "")
+                if "builder" in low and "hut" in low:
+                    continue  # gem-priced, never auto-buy
+                if "wall" in low:
+                    continue  # walls are never part of a rush
+                for rank, key in enumerate(priority):
+                    if key.replace(" ", "") in low and rank < best_rank:
+                        best_rank = rank
+                        best = (text, cy)
+                        break
+            if best:
+                log.info("upgrade target: %s", best[0])
+                y = y0 + best[1]
+                return Match("priority_row", 1.0, int(0.81 * width), y, 0, 0)
+            if not allow_defense:
+                # Nothing on the priority list is suggested; skip this cycle
+                # rather than spend a builder on a defence.
+                return None
+        return self.find(["suggested_row"])
+
+    def maybe_upgrade(self) -> bool:
+        """Start one gold upgrade from the Suggested upgrades list.
+
+        Never taps a gem price: the confirm dialog is skipped when a gem
+        button or gem icon is visible, and only gold costs are confirmed.
+        """
+        up = self.cfg.get("upgrade", {})
+        if not up.get("enabled"):
+            return False
+        needed = (
+            "build_button", "rec_panel", "suggested_row", "upgrade_button",
+            "confirm_button", "gold_icon", "gem_icon",
+        )
+        if not all(self.templates.has(name) for name in needed):
+            return False
+        every = int(up.get("attempt_every_attacks", 4))
+        if every <= 0 or self.attacks == 0 or self.attacks % every:
+            return False
+        if self.upgrades_done >= int(up.get("max_per_run", 2)):
+            return False
+        self.shot()
+        build = self.find(["build_button"])
+        if not build:
+            return False
+        self.tap_match(build)
+        self.pause_random(1.2, 2.0)
+        # From here the screen has changed, so every exit reports True: the
+        # state machine then re-detects the screen instead of tapping the
+        # attack button over an open upgrade panel.
+        self.shot()
+        if not self.find(["rec_panel"]):
+            log.info("upgrade panel did not open")
+            return True
+        row = self.pick_upgrade_row()
+        if not row:
+            log.info("no suggested upgrade")
+            self.close_overlay()
+            return True
+        self.tap_match(row)
+        self.pause_random(1.0, 1.8)
+        self.shot()
+        button = self.find(["upgrade_button"])
+        if not button:
+            log.info("no upgrade button for suggestion")
+            self.close_overlay()
+            return True
+        self.tap_match(button)
+        self.pause_random(1.2, 2.0)
+        self.shot()
+        if self.find(["gem_button"]) or self.find(["gem_icon"]):
+            log.info("upgrade costs gems, skipping")
+            self.close_overlay()
+            return True
+        if not self.find(["gold_icon"]):
+            log.info("upgrade cost is not gold, skipping")
+            self.close_overlay()
+            return True
+        confirm = self.find(["confirm_button"])
+        if not confirm:
+            log.info("no confirm button, skipping")
+            self.close_overlay()
+            return True
+        if self.dry_run or up.get("dry_run", True):
+            log.info("dry run: would confirm gold upgrade")
+            self.close_overlay()
+            return True
+        self.tap_match(confirm)
+        self.pause_random(1.5, 2.5)
+        self.upgrades_done += 1
+        log.info("upgrade started (#%d this run)", self.upgrades_done)
+        return True
+
+    def placement_cfg(self) -> dict:
+        return self.cfg.get("placement", {}) or {}
+
+    def placement_ready(self) -> bool:
+        """Placement is enabled and its confirm template is calibrated."""
+        cfg = self.placement_cfg()
+        return bool(cfg.get("enabled")) and self.templates.has(
+            str(cfg.get("confirm", "place_confirm"))
+        )
+
+    def handle_placement(self) -> bool:
+        """Finish a placement/move screen the game already opened."""
+        if not self.placement_ready():
+            return False
+        confirm_name = str(self.placement_cfg().get("confirm", "place_confirm"))
+        self.shot()
+        if not self.find([confirm_name]):
+            return False
+        return self._drop_and_confirm(confirm_name)
+
+    def place_building(self) -> bool:
+        """Enter move/placement mode (if needed), drop the building, confirm."""
+        if not self.placement_ready():
+            return False
+        cfg = self.placement_cfg()
+        if self.placements_done >= int(cfg.get("attempts_per_run", 3)):
+            return False
+        confirm_name = str(cfg.get("confirm", "place_confirm"))
+        self.shot()
+        if not self.find([confirm_name]):
+            move_name = str(cfg.get("move", "move"))
+            if not self.templates.has(move_name):
+                return False
+            move = self.find([move_name])
+            if not move:
+                return False
+            self.tap_match(move)
+            self.pause_random(1.0, 2.0)
+            self.shot()
+            if not self.find([confirm_name]):
+                log.info("entered placement mode but no confirm button")
+                self.cancel_placement()
+                return True
+        return self._drop_and_confirm(confirm_name)
+
+    def _drop_and_confirm(self, confirm_name: str) -> bool:
+        target = self.placement_cfg().get("target", [0.5, 0.62])
+        self.tap_frac(float(target[0]), float(target[1]))
+        self.pause_random(0.6, 1.2)
+        self.shot()
+        confirm = self.find([confirm_name])
+        if not confirm:
+            log.info("placement not accepted (maybe an invalid spot), cancelling")
+            self.cancel_placement()
+            return True
+        self.tap_match(confirm)
+        self.pause_random(1.0, 2.0)
+        self.placements_done += 1
+        log.info("building placed (#%d this run)", self.placements_done)
+        return True
+
+    def cancel_placement(self) -> None:
+        cancel_name = str(self.placement_cfg().get("cancel", "place_cancel"))
+        if self.templates.has(cancel_name):
+            self.shot()
+            cancel = self.find([cancel_name])
+            if cancel:
+                self.tap_match(cancel)
+                self.pause_random(0.6, 1.2)
+                return
+        self.device.key("KEYCODE_BACK")
+        self.pause_random(0.6, 1.2)
+
     def close_overlay(self) -> None:
+        self.shot()
         close = self.find(["close_x"])
         if close:
             self.tap_match(close)
@@ -381,6 +585,10 @@ class Bot:
             self.pause_random(3.0, 5.0)
             return "restart"
 
+        if self.handle_placement():
+            self.unknown_steps = 0
+            return "place"
+
         match = self.find(["return_home"])
         if match:
             self.tap_match(match)
@@ -390,6 +598,8 @@ class Bot:
 
         match = self.find(["attack_button"])
         if match:
+            if self.maybe_upgrade():
+                return "upgrade"
             self.tap_match(match)
             if not self.wait_for(["find_match"], timeout=12):
                 log.warning("attack menu did not open")
@@ -413,6 +623,12 @@ class Bot:
         match = self.find(["attack_now"])
         if match:
             if not self.army_ready():
+                if self.cfg["farm"].get("train_each_attack", True) and time.time() - self.last_train > 120:
+                    self.last_train = time.time()
+                    try:
+                        self.train()
+                    except Exception as exc:
+                        log.debug("train skipped: %s", exc)
                 return "waiting_army"
             self.tap_match(match)
             self.pause_random(1.5, 3.0)
@@ -497,7 +713,6 @@ class Bot:
         max_unknown = int(self.cfg["safety"].get("max_unknown_steps", 10))
         break_every = int(self.cfg["farm"].get("attacks_before_break", 12))
         break_range = self.cfg["farm"].get("break_minutes", [8, 20])
-        train_each = bool(self.cfg["farm"].get("train_each_attack", True))
         self.stats["sessions"] = int(self.stats.get("sessions", 0)) + 1
         log.info("bot started for up to %.0f minutes", minutes)
 
@@ -517,12 +732,6 @@ class Bot:
                     self.unknown_steps = 0
                     continue
 
-                if label == "return_home" and train_each:
-                    try:
-                        self.train()
-                    except Exception as exc:
-                        log.debug("train skipped: %s", exc)
-
                 if break_every > 0 and self.attacks_since_break >= break_every:
                     self.attacks_since_break = 0
                     self.take_break(break_range)
@@ -537,6 +746,12 @@ class Bot:
         try:
             self.shot()
             if self.find(["attack_button"]):
+                return
+            result = self.find(["return_home"])
+            if result:
+                log.info("leaving result screen before exit")
+                self.tap_match(result)
+                self.pause_random(1.0, 2.0)
                 return
             if self.find(["surrender", "end_battle"]):
                 log.info("ending battle before exit")
