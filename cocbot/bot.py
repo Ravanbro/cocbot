@@ -690,6 +690,8 @@ class Bot:
                 + ", ".join(missing)
                 + " - run `python -m cocbot calibrate`"
             )
+        # Keep the phone's storage from filling with old failure shots.
+        config_mod.prune_fail_screenshots(self.cfg)
         # Startup can hit a sleeping Shizuku; the connection usually returns.
         for attempt in range(4):
             try:

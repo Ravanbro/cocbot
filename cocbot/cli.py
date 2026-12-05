@@ -16,6 +16,8 @@ from .vision import TemplateSet
 
 def setup_logging(verbose: bool = False) -> None:
     config_mod.ensure_dirs()
+    config_mod.rotate_log()
+    config_mod.prune_fail_screenshots()
     level = logging.DEBUG if verbose else logging.INFO
     handlers = [logging.StreamHandler(sys.stdout)]
     try:

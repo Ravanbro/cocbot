@@ -215,6 +215,10 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
     "cancel": "place_cancel",
     "target": [0.5, 0.62],
     "attempts_per_run": 3
+  },
+  "logs": {
+    "keep_fail": 40,
+    "max_log_mb": 5
   }
 }
 ```
@@ -235,6 +239,9 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
 - `placement.target` is where a building is dropped on the base, as fractions of
   the screen. Run `cocbot place` once to test it, then it also happens inside the
   farming loop whenever a placement screen appears.
+- `logs.keep_fail` caps the failure screenshots in `logs/fail/` (newest kept);
+  `logs.max_log_mb` rotates `bot.log` to `bot.log.1` past that size. Both are
+  enforced at startup, so the bot cannot fill the phone's storage.
 
 ---
 

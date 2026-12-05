@@ -77,6 +77,11 @@ DEFAULTS = {
         "target": [0.5, 0.62],
         "attempts_per_run": 3,
     },
+    "logs": {
+        # Keep only the newest failure screenshots; rotate bot.log past max size.
+        "keep_fail": 40,
+        "max_log_mb": 5,
+    },
 }
 
 
@@ -113,3 +118,43 @@ def write_default(path: Path | None = None) -> Path:
 def ensure_dirs() -> None:
     for directory in (TEMPLATE_DIR, LOG_DIR, LOG_DIR / "fail"):
         os.makedirs(directory, exist_ok=True)
+
+
+def prune_fail_screenshots(cfg: dict | None = None, log_dir: Path | None = None) -> int:
+    """Delete all but the newest `logs.keep_fail` failure screenshots."""
+    cfg = cfg or load()
+    keep = max(0, int(cfg.get("logs", {}).get("keep_fail", 40)))
+    fail = Path(log_dir or LOG_DIR) / "fail"
+    if not fail.is_dir():
+        return 0
+    shots = [
+        path
+        for path in fail.iterdir()
+        if path.is_file() and path.suffix.lower() in (".png", ".jpg", ".jpeg")
+    ]
+    shots.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    removed = 0
+    for old in shots[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def rotate_log(cfg: dict | None = None, log_dir: Path | None = None) -> bool:
+    """Move an oversized bot.log aside so it does not grow without bound."""
+    cfg = cfg or load()
+    max_bytes = max(0.0, float(cfg.get("logs", {}).get("max_log_mb", 5))) * 1024 * 1024
+    log = Path(log_dir or LOG_DIR) / "bot.log"
+    if not log.is_file() or log.stat().st_size <= max_bytes:
+        return False
+    backup = log.with_name("bot.log.1")
+    try:
+        if backup.exists():
+            backup.unlink()
+        log.rename(backup)
+        return True
+    except OSError:
+        return False

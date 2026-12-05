@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install deps
+        run: pip install --disable-pip-version-check numpy opencv-python-headless
+      - name: Smoke test (fake device)
+        run: python tests/test_smoke.py
+      - name: Calibration endpoints
+        run: python tests/test_calibrate.py
+      - name: Log retention
+        run: python tests/test_logs.py
