@@ -14,8 +14,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cocbot.calibrate import Calibrator, make_handler  # noqa: E402
-from cocbot.vision import TemplateSet  # noqa: E402
+from cocbot.calibrate import Calibrator, make_handler
+from cocbot.vision import TemplateSet
 
 
 def post(base: str, path: str, payload: dict) -> dict:

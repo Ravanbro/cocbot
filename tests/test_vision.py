@@ -13,7 +13,7 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cocbot import vision  # noqa: E402
+from cocbot import vision
 
 
 def main() -> int:

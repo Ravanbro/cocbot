@@ -15,10 +15,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cocbot import config as config_mod  # noqa: E402
-from cocbot.bot import REQUIRED, Bot  # noqa: E402
-from cocbot.device import FakeDevice  # noqa: E402
-from cocbot.vision import TemplateSet  # noqa: E402
+from cocbot import config as config_mod
+from cocbot import reading
+from cocbot import vision
+from cocbot.bot import Bot
+from cocbot.device import FakeDevice, parse_touch_devices
+from cocbot.vision import TemplateSet
 
 W, H = 720, 1280
 
@@ -33,6 +35,7 @@ BUTTONS = {
     "ok_button": (270, 40, 180, 100),
     "move": (560, 640, 140, 110),
     "place_confirm": (560, 1080, 140, 110),
+    "next_button": (60, 900, 120, 100),
 }
 
 
@@ -70,6 +73,7 @@ def build_frames() -> dict[str, np.ndarray]:
         "home": frame((35, 90, 45), 1, ["attack_button"]),
         "attack_menu": frame((40, 40, 70), 2, ["find_match"]),
         "army": frame((45, 70, 55), 5, ["attack_now"]),
+        "scout": frame((45, 70, 55), 8, ["attack_now", "next_button"]),
         "battle": frame((70, 55, 30), 3, ["end_battle", "surrender", "surrender_confirm"]),
         "result": frame((25, 25, 25), 4, ["return_home", "ok_button"]),
         "home_move": frame((52, 84, 40), 6, ["move"]),
@@ -150,6 +154,7 @@ def calibrate_templates(directory: Path, frames: dict[str, np.ndarray]) -> Templ
         ("ok_button", "result"),
         ("move", "home_move"),
         ("place_confirm", "place"),
+        ("next_button", "scout"),
     ):
         x, y, w, h = BUTTONS[name]
         crop = frames[source][y : y + h, x : x + w]
@@ -168,6 +173,7 @@ def main() -> int:
          "max_unknown_steps": 100}
     )
     cfg["farm"].update({"attacks_before_break": 0, "battle_max_seconds": 15, "require_full_army": False})
+    cfg["history"]["enabled"] = False
     cfg["vision"]["threshold"] = 0.95
 
     device = ScriptDevice(cfg, frames)
@@ -229,9 +235,100 @@ def main() -> int:
     pbot.cfg["upgrade"].update({"allow_defense": False, "priority": ["army camp"]})
     assert pbot.pick_upgrade_row() is None, "rush fell back to a defence"
 
+    # --- deploy geometry: red line, ground filter, touch parser (offline) ---
+    parsed = parse_touch_devices(
+        """
+add device 1: /dev/input/event6
+  name:     "sec_touchscreen"
+  events:
+    ABS (0003): ABS_MT_POSITION_X : value 0, min 0, max 32767, fuzz 0, flat 0, resolution 0
+                ABS_MT_POSITION_Y : value 0, min 0, max 32767, fuzz 0, flat 0, resolution 0
+add device 2: /dev/input/event2
+  name:     "gpio-keys"
+"""
+    )
+    assert parsed == [("/dev/input/event6", 32767, 32767)], parsed
+
+    # A synthetic base with a big red boundary must be detected.
+    synth = np.full((720, 1280, 3), (40, 120, 40), np.uint8)
+    cv2.rectangle(synth, (300, 150), (980, 560), (40, 40, 230), 6)
+    red_box = vision.deploy_forbidden_box(synth)
+    assert red_box is not None, "red deploy boundary not detected"
+    assert abs(red_box[0] - 300) <= 8 and abs(red_box[2] - 980) <= 8, red_box
+    assert abs(red_box[1] - 150) <= 8 and abs(red_box[3] - 560) <= 8, red_box
+
+    # Real battle frame: grass is deployable, red line/roof is not.
+    battle = vision.imread(ROOT / "logs" / "battle_live.png")
+    if battle is not None:
+        bh, bw = battle.shape[:2]
+        assert vision.deploy_point_ok(battle, 442, 162), "grass rejected"
+        assert not vision.deploy_point_ok(battle, 2246, 723), "red accepted"
+
+        geo = Bot(cfg, device=ScriptDevice(cfg, frames), templates=templates)
+        geo.width, geo.height = bw, bh
+        geo.screen = battle
+        box = (600, 300, 1700, 760)
+        points = geo._field_points(["top", "bottom"], 9, box)
+        flat = [p for pts in points.values() for p in pts]
+        assert flat, "no deploy points generated"
+        bx0, by0, bx1, by1 = box
+        inside = [p for p in flat if bx0 < p[0] < bx1 and by0 < p[1] < by1]
+        assert not inside, f"deploy points inside base: {inside}"
+        assert all(0 <= x < bw and 0 <= y < bh for x, y in flat), flat
+
+    # --- loot gating + history (offline) --------------------------------
+    scout = np.full((720, 1280, 3), (30, 30, 30), np.uint8)
+    for key, (x, y, w, h), value in (
+        ("gold", (62, 90, 150, 26), "250000"),
+        ("elixir", (62, 127, 150, 26), "180000"),
+        ("dark", (62, 166, 150, 26), "3200"),
+    ):
+        cv2.putText(
+            scout, value, (x + 2, y + h - 5), cv2.FONT_HERSHEY_SIMPLEX,
+            0.62, (255, 255, 255), 2, cv2.LINE_AA,
+        )
+    loot = reading.read_scout_loot(scout)
+    assert loot == {"gold": 250000, "elixir": 180000, "dark": 3200}, loot
+    assert reading.loot_passes(loot, 100000, 100000, 1000), "good offer rejected"
+    assert not reading.loot_passes(loot, 300000, 0, 0), "poor offer accepted"
+    assert reading.read_number(None) is None, "None crop should be unreadable"
+
+    # The scouting state machine must press Next on a below-minimum offer.
+    scfg = config_mod.load()
+    scfg["history"]["enabled"] = False
+    scfg["farm"].update({"minimum_gold": 10**9, "max_searches": 5})
+    scfg["safety"].update(
+        {"jitter_px": 0, "delay_scale": 0.0, "screenshot_interval": 0.0}
+    )
+    sdev = FakeDevice(scfg, {"home": frames["scout"]})
+    sbot = Bot(scfg, device=sdev, templates=templates)
+    sbot.pause = lambda *_: None
+    label = sbot.step()
+    assert label == "skip_base", f"loot gate did not skip: {label}"
+    assert any(near(t, center("next_button")) for t in sdev.taps), "Next not tapped"
+    assert sbot.searches == 1 and sbot.stats["skipped"] == 1, sbot.stats
+
+    from cocbot.history import History
+
+    db = temp / "history.db"
+    with History(db) as hist:
+        sid = hist.start_session()
+        hist.record_attack(sid, 1, {"gold": 1000, "elixir": 500, "dark": 20})
+        hist.record_attack(sid, 2, {"gold": 9000}, skipped=True)
+        hist.record_wall(sid, "gold", 50000)
+        hist.finish_session(sid)
+        row = hist.sessions()[0]
+        assert row["attacks"] == 1, row
+        assert row["skipped"] == 1, row
+        assert row["loot_gold"] == 1000, row
+        assert row["walls"] == 1, row
+        detail = hist.session_detail(int(row["id"]))
+        assert len(detail["attacks"]) == 2 and detail["session"], detail
+
     print(
         f"PASS attacks={stats['attacks']} taps={len(device.taps)} "
-        f"scaled_score={match.score:.3f} chest=ok placement=ok rush=ok"
+        f"scaled_score={match.score:.3f} chest=ok placement=ok rush=ok "
+        f"redline=ok ground=ok touch=ok loot=ok history=ok gate=ok"
     )
     return 0
 

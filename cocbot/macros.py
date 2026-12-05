@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .bot import Bot, BotStuck
+from .bot import Bot
 
 
 class MacroError(RuntimeError):

@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cocbot import config as config_mod  # noqa: E402
+from cocbot import config as config_mod
 
 
 def main() -> int:
@@ -19,7 +19,8 @@ def main() -> int:
 
     cfg = config_mod.load(partial)
     assert cfg["vision"]["threshold"] == 0.9
-    assert cfg["farm"]["deploy_columns"] == config_mod.DEFAULTS["farm"]["deploy_columns"]
+    assert cfg["farm"]["deploy_sides"] == config_mod.DEFAULTS["farm"]["deploy_sides"]
+    assert cfg["history"]["enabled"] == config_mod.DEFAULTS["history"]["enabled"]
     assert cfg["logs"]["keep_fail"] == 40
     assert cfg["placement"]["target"] == [0.5, 0.62]
 

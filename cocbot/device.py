@@ -85,6 +85,137 @@ class BaseDevice:
     def key(self, code: str) -> None:
         self.shell(f"input keyevent {code}")
 
+    def deploy_select(self, card_xy, field_xy, hold_ms: int = 600) -> None:
+        """Select one battle-bar slot, then press-hold the field to dump it.
+
+        Runs in a single shell call so the tap/hold gap is 150 ms, not the
+        ~1 s adb round-trip that made troops die one at a time.
+        """
+        cx, cy = int(card_xy[0]), int(card_xy[1])
+        fx, fy = int(field_xy[0]), int(field_xy[1])
+        hold = max(60, int(hold_ms))
+        self.shell(
+            f"input tap {cx} {cy} ; sleep 0.15 ; "
+            f"input swipe {fx} {fy} {fx} {fy} {hold}",
+            timeout=int(hold / 1000) + 15,
+        )
+
+    def deploy_hold(self, field_xy, hold_ms: int = 600) -> None:
+        """Press-hold a field point without touching the card again.
+
+        Used for a slot that is already armed (tapping its card a second time
+        would deselect it, turning the hold into a camera pan).
+        """
+        fx, fy = int(field_xy[0]), int(field_xy[1])
+        hold = max(60, int(hold_ms))
+        self.shell(
+            f"input swipe {fx} {fy} {fx} {fy} {hold}",
+            timeout=int(hold / 1000) + 15,
+        )
+
+    def touch_info(self) -> tuple[str, int, int]:
+        """Return (event node, max_x, max_y) of the real multitouch screen.
+
+        `getevent -pl` is parsed instead of hard-coding `/dev/input/event6`
+        with a 4095 range, because both change between phones and ROMs. Falls
+        back to the configured/default node when the device list is unreadable.
+        """
+        cached = getattr(self, "_touch_info", None)
+        if cached is not None:
+            return cached
+        dev = str(self.cfg.get("touch_device") or "").strip()
+        max_x = max_y = 4095
+        try:
+            res = self.shell("getevent -pl")
+            parsed = parse_touch_devices(res.out + res.err)
+        except (OSError, subprocess.SubprocessError):
+            parsed = []
+        if parsed:
+            by_path = {path: (x, y) for path, x, y in parsed}
+            if dev not in by_path:
+                dev = parsed[0][0]
+            max_x, max_y = by_path.get(dev, parsed[0][1:])
+        if not dev:
+            dev = "/dev/input/event6"
+        self._touch_info = (dev, int(max_x), int(max_y))
+        return self._touch_info
+
+    def _pinch(self, width: int, height: int, direction: str) -> None:
+        """Two-finger pinch via sendevent. ``out`` zooms out, ``in`` zooms in."""
+        w = int(width or self.width)
+        h = int(height or self.height)
+        if w <= 0 or h <= 0:
+            return
+        dev, max_x, max_y = self.touch_info()
+
+        def sx(value: float) -> int:
+            return max(0, min(max_x, int(value * max_x / w)))
+
+        def sy(value: float) -> int:
+            return max(0, min(max_y, int(value * max_y / h)))
+
+        cx, cy = w // 2, h // 2
+        spread = int(w * 0.18)
+        tight = int(spread * 0.15)
+        # Pinch-in (fingers together) zooms out; pinch-out zooms in.
+        start0, start1, end0, end1 = (
+            (cx - spread, cx + spread, cx - tight, cx + tight)
+            if direction == "out"
+            else (cx - tight, cx + tight, cx - spread, cx + spread)
+        )
+        frames = 10
+        cmds = [f"sendevent {dev} 1 330 1", f"sendevent {dev} 0 0 0"]
+
+        def frame(x0: int, x1: int) -> None:
+            cmds.extend([
+                f"sendevent {dev} 3 47 0",
+                f"sendevent {dev} 3 57 1",
+                f"sendevent {dev} 3 53 {sx(x0)}",
+                f"sendevent {dev} 3 54 {sy(cy)}",
+                f"sendevent {dev} 3 47 1",
+                f"sendevent {dev} 3 57 2",
+                f"sendevent {dev} 3 53 {sx(x1)}",
+                f"sendevent {dev} 3 54 {sy(cy)}",
+                f"sendevent {dev} 0 0 0",
+            ])
+
+        for i in range(frames + 1):
+            t = i / frames
+            frame(int(start0 + (end0 - start0) * t), int(start1 + (end1 - start1) * t))
+            cmds.append("sleep 0.02")
+        cmds.extend([
+            f"sendevent {dev} 3 47 0",
+            f"sendevent {dev} 3 57 -1",
+            f"sendevent {dev} 3 47 1",
+            f"sendevent {dev} 3 57 -1",
+            f"sendevent {dev} 1 330 0",  # BTN_TOUCH up
+            f"sendevent {dev} 0 0 0",
+        ])
+        res = self.shell(" ; ".join(cmds), timeout=20)
+        if not res.ok:
+            raise DeviceError(
+                "pinch-zoom failed: " + (res.err or res.out).strip()[:200]
+            )
+
+    def zoom_out(self, width: int | None = None, height: int | None = None) -> None:
+        """Pinch in to zoom the camera out (see more of the base)."""
+        self._pinch(int(width or self.width), int(height or self.height), "out")
+
+    def zoom_in(self, width: int | None = None, height: int | None = None) -> None:
+        """Pinch out to zoom the camera in (place troops precisely)."""
+        self._pinch(int(width or self.width), int(height or self.height), "in")
+
+    def pan(self, dx: int, dy: int, ms: int = 350) -> None:
+        """Drag the battlefield camera by (dx, dy) screen pixels."""
+        w = int(self.width or 0)
+        h = int(self.height or 0)
+        if not w or not h:
+            return
+        cx, cy = w // 2, h // 2
+        x2 = max(20, min(w - 20, cx + int(dx)))
+        y2 = max(20, min(h - 20, cy + int(dy)))
+        self.swipe(cx, cy, x2, y2, ms)
+
     def text(self, value: str) -> None:
         self.shell("input text " + shlex.quote(value.replace(" ", "%s")))
 
@@ -111,6 +242,7 @@ class RishDevice(BaseDevice):
             try:
                 proc = subprocess.run(
                     [binary, "-c", command],
+                    check=False,
                     capture_output=True,
                     timeout=timeout or self.timeout,
                 )
@@ -138,6 +270,8 @@ class RishDevice(BaseDevice):
                     + (out + err).strip()[:300]
                 )
             return ShellResult(proc.returncode, out, err)
+        # Should not be reached, but mypy needs a return
+        raise DeviceError("rish: exhausted retry attempts without success")
 
 
     def screencap(self) -> np.ndarray:
@@ -177,6 +311,7 @@ class AdbDevice(BaseDevice):
         try:
             proc = subprocess.run(
                 self._base() + ["shell", command],
+                check=False,
                 capture_output=True,
                 timeout=timeout or self.timeout,
             )
@@ -191,19 +326,101 @@ class AdbDevice(BaseDevice):
         )
 
     def screencap(self) -> np.ndarray:
+        """Capture the screen, retrying the flaky ``exec-out screencap`` path.
+
+        On a busy real phone `adb exec-out screencap -p` occasionally returns
+        empty/garbled bytes (the "no PNG data" error). Retry a few times, then
+        fall back to writing the PNG on the device and `adb pull`-ing it.
+        """
+        last_error = "no data"
+        for attempt in range(4):
+            try:
+                proc = subprocess.run(
+                    self._base() + ["exec-out", "screencap", "-p"],
+                    check=False,
+                    capture_output=True,
+                    timeout=self.timeout,
+                )
+            except FileNotFoundError as exc:
+                raise DeviceError(f"adb not found: {exc}") from exc
+            except subprocess.TimeoutExpired:
+                last_error = "timeout"
+            else:
+                image = decode_png(proc.stdout)
+                if image is not None and image.size and image.shape[0] > 100:
+                    self.height, self.width = image.shape[:2]
+                    return image
+                last_error = (proc.stderr or b"empty png").decode(
+                    "utf-8", "replace"
+                ).strip()[:200] or "empty png"
+            time.sleep(0.3 * (attempt + 1))
+
+        image = self._capture_via_pull()
+        if image is not None:
+            self.height, self.width = image.shape[:2]
+            return image
+        raise DeviceError(f"adb screencap returned no PNG data ({last_error})")
+
+    def _capture_via_pull(self) -> np.ndarray | None:
+        """Fallback capture: write the screenshot on the phone, then pull it."""
+        remote = f"{self.sdcard}/screen.png"
+        local = "/tmp/opencode/cocbot-screen.png"
         try:
+            self.shell(f"mkdir -p {shlex.quote(self.sdcard)}")
+            res = self.shell(f"screencap -p {shlex.quote(remote)}")
+            if not res.ok:
+                return None
+            os.makedirs(os.path.dirname(local), exist_ok=True)
             proc = subprocess.run(
-                self._base() + ["exec-out", "screencap", "-p"],
+                self._base() + ["pull", remote, local],
+                check=False,
                 capture_output=True,
                 timeout=self.timeout,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-            raise DeviceError(f"adb screencap failed: {exc}") from exc
-        image = decode_png(proc.stdout)
-        if image is None:
-            raise DeviceError("adb screencap returned no PNG data")
-        self.height, self.width = image.shape[:2]
-        return image
+            if proc.returncode != 0:
+                return None
+            return read_png(local)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+
+def parse_touch_devices(text: str) -> list[tuple[str, int, int]]:
+    """Parse ``getevent -pl`` output for multitouch screens.
+
+    Returns ``[(node, max_x, max_y), ...]`` for every input device that
+    exposes both ABS_MT_POSITION_X and ABS_MT_POSITION_Y.
+    """
+    import re
+
+    max_re = re.compile(r"max\s+(\d+)")
+    devices: list[tuple[str, int, int]] = []
+    path: str | None = None
+    max_x = max_y = None
+
+    def flush() -> None:
+        nonlocal path, max_x, max_y
+        if path and max_x and max_y:
+            devices.append((path, max_x, max_y))
+        path, max_x, max_y = None, None, None
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("add device"):
+            flush()
+            path = line.rsplit(":", 1)[-1].strip() or None
+            continue
+        if path is None:
+            continue
+        match = max_re.search(line)
+        if not match:
+            continue
+        value = int(match.group(1))
+        if "ABS_MT_POSITION_X" in line:
+            max_x = value
+        elif "ABS_MT_POSITION_Y" in line:
+            max_y = value
+    flush()
+    return devices
 
 
 def decode_png(data: bytes) -> np.ndarray | None:
@@ -232,20 +449,20 @@ def make_device(cfg: dict) -> BaseDevice:
     backend = str(cfg["device"].get("backend", "auto")).lower()
 
     if backend in ("rish", "auto"):
-        device = RishDevice(cfg)
-        probe = device.shell("id", timeout=15)
+        rish_device = RishDevice(cfg)
+        probe = rish_device.shell("id", timeout=15)
         if "uid=" in (probe.out + probe.err):
-            return device
+            return rish_device
         if backend == "rish":
             raise DeviceError(
                 "rish is not connected: " + (probe.err or probe.out).strip()[:300]
             )
 
     if backend in ("adb", "auto"):
-        device = AdbDevice(cfg)
-        probe = device.shell("id", timeout=15)
+        adb_device = AdbDevice(cfg)
+        probe = adb_device.shell("id", timeout=15)
         if "uid=" in (probe.out + probe.err):
-            return device
+            return adb_device
         if backend == "adb":
             raise DeviceError(
                 "adb is not connected: " + (probe.err or probe.out).strip()[:300]
@@ -282,6 +499,23 @@ class FakeDevice(BaseDevice):
 
     def swipe(self, x1, y1, x2, y2, ms=300) -> None:  # pragma: no cover
         self.taps.append((int(x2), int(y2)))
+
+    def deploy_select(self, card_xy, field_xy, hold_ms: int = 600) -> None:
+        # Simulate the real select+dump so the offline state machine advances.
+        self.tap(int(card_xy[0]), int(card_xy[1]))
+        self.tap(int(field_xy[0]), int(field_xy[1]))
+
+    def deploy_hold(self, field_xy, hold_ms: int = 600) -> None:
+        self.tap(int(field_xy[0]), int(field_xy[1]))
+
+    def zoom_out(self, width: int | None = None, height: int | None = None) -> None:
+        return
+
+    def zoom_in(self, width: int | None = None, height: int | None = None) -> None:
+        return
+
+    def pan(self, dx: int, dy: int, ms: int = 350) -> None:
+        return
 
     def on_tap(self, x: int, y: int) -> None:
         pass

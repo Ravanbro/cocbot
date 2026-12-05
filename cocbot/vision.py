@@ -172,12 +172,12 @@ class TemplateSet:
             scale = screen_width / float(self.ref_width)
         else:
             scale = 1.0
-        key = (name, max(1, int(round(scale * 1000))))
+        key = (name, max(1, round(scale * 1000)))
         if key in self._cache:
             return self._cache[key]
         if abs(scale - 1.0) > 0.01:
-            new_w = max(4, int(round(image.shape[1] * scale)))
-            new_h = max(4, int(round(image.shape[0] * scale)))
+            new_w = max(4, round(image.shape[1] * scale))
+            new_h = max(4, round(image.shape[0] * scale))
             interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
             image = cv2.resize(image, (new_w, new_h), interpolation=interp)
         self._cache[key] = image
@@ -203,8 +203,8 @@ class TemplateSet:
                 candidate = cv2.resize(
                     base,
                     (
-                        max(4, int(round(base.shape[1] * factor))),
-                        max(4, int(round(base.shape[0] * factor))),
+                        max(4, round(base.shape[1] * factor)),
+                        max(4, round(base.shape[0] * factor)),
                     ),
                     interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_LINEAR,
                 )
@@ -268,7 +268,7 @@ def match_template(
     flat = float(tpl.std()) < 2.0
     if flat:
         result = cv2.matchTemplate(gray, tpl, cv2.TM_SQDIFF_NORMED)
-        score_matrix = 1.0 - result
+        score_matrix: np.ndarray = 1.0 - result
     else:
         result = cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED)
         score_matrix = result
@@ -351,7 +351,7 @@ def loot_side_scores(screen: np.ndarray) -> dict[str, float]:
             "top": cy,
             "bottom": rh - cy,
         }
-        side = min(distances, key=distances.get)
+        side = min(distances, key=lambda k: distances[k])
         scores[side] += area
     return scores
 
@@ -362,8 +362,105 @@ def top_loot_sides(screen: np.ndarray, count: int = 2) -> list[str]:
     if not any(scores.values()):
         # No storages visible: fall back to the two wide horizontal sides.
         return ["left", "right"][: max(1, count)]
-    order = sorted(scores, key=scores.get, reverse=True)
+    order = sorted(scores, key=lambda k: scores[k], reverse=True)
     return order[: max(1, count)]
+
+
+# Bright, saturated red: the deploy boundary CoC draws around the enemy base
+# once a troop is armed, plus the red-roofed buildings that sit inside it.
+_RED_RANGES = (
+    (np.array([0, 120, 110]), np.array([10, 255, 255])),
+    (np.array([170, 120, 110]), np.array([180, 255, 255])),
+)
+
+
+def red_mask(screen: np.ndarray) -> np.ndarray:
+    import cv2
+
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for low, high in _RED_RANGES:
+        mask |= cv2.inRange(hsv, low, high)
+    return mask
+
+
+def deploy_forbidden_box(
+    screen: np.ndarray,
+) -> tuple[int, int, int, int] | None:
+    """Bounding box of the enemy base (inside the red deploy line).
+
+    The red line changes with every base, so it is detected from the live
+    frame. Deployable ground is *outside* this box. The HUD, the troop tray and
+    the red End-Battle button are excluded so they cannot skew the box. Returns
+    None when no convincing boundary/base is visible (then the caller uses its
+    fixed outer-ring fallback).
+    """
+    import cv2
+
+    h, w = screen.shape[:2]
+    mask = red_mask(screen)
+    keep = np.zeros_like(mask)
+    x0, x1 = int(0.05 * w), int(0.99 * w)
+    y0, y1 = int(0.07 * h), int(0.85 * h)
+    keep[y0:y1, x0:x1] = 255
+    keep[int(0.62 * h) :, : int(0.20 * w)] = 0  # End Battle / Surrender button
+    mask = cv2.bitwise_and(mask, keep)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+    n, _labels, stats, _cents = cv2.connectedComponentsWithStats(mask)
+    boxes = []
+    for i in range(1, n):
+        if int(stats[i, cv2.CC_STAT_AREA]) < 120:
+            continue
+        left = int(stats[i, cv2.CC_STAT_LEFT])
+        top = int(stats[i, cv2.CC_STAT_TOP])
+        boxes.append(
+            (
+                left,
+                top,
+                left + int(stats[i, cv2.CC_STAT_WIDTH]),
+                top + int(stats[i, cv2.CC_STAT_HEIGHT]),
+            )
+        )
+    if not boxes:
+        return None
+    bx0 = min(b[0] for b in boxes)
+    by0 = min(b[1] for b in boxes)
+    bx1 = max(b[2] for b in boxes)
+    by1 = max(b[3] for b in boxes)
+    # A real boundary encloses a good chunk of the field; scattered red
+    # decorations alone are not trusted (they would under-estimate the base,
+    # and "just outside a too-small box" is still inside the real red line).
+    if (bx1 - bx0) < 0.40 * w or (by1 - by0) < 0.30 * h:
+        return None
+    return bx0, by0, bx1, by1
+
+
+def deploy_point_ok(screen: np.ndarray, x: int, y: int, patch: int = 14) -> bool:
+    """True when (x, y) looks like open deployable ground, not base or line.
+
+    CoC villages sit on green grass; buildings are grey/neutral and the red
+    boundary is red. A small patch is sampled so a single antialiased pixel
+    cannot flip the decision. Unknown themes are handled by the caller's
+    fallback, which keeps all candidate points.
+    """
+    h, w = screen.shape[:2]
+    x = int(x)
+    y = int(y)
+    if x < patch or y < patch or x >= w - patch or y >= h - patch:
+        return False
+    patch_px = screen[y - patch : y + patch, x - patch : x + patch]
+    if patch_px.size == 0:
+        return False
+    b, g, r = (float(v) for v in patch_px.reshape(-1, 3).mean(axis=0))
+    if r > 110 and r - g > 35 and r - b > 55:
+        return False  # red line, red roof, lava
+    if max(b, g, r) - min(b, g, r) < 22:
+        return False  # grey building or UI panel
+    if g + 8 >= r and g > b + 25 and g > 55:
+        return True  # grass / open ground
+    return False
 
 
 def ocr_text(image: np.ndarray, psm: str = "11", extra: tuple[str, ...] = ()) -> str:
@@ -373,16 +470,30 @@ def ocr_text(image: np.ndarray, psm: str = "11", extra: tuple[str, ...] = ()) ->
     import tempfile
 
     binary = os.environ.get("TESSERACT", "tesseract")
-    tessdata = os.environ.get(
-        "TESSDATA_PREFIX", "/data/user/0/com.oc.ide/files/usr/share/tessdata"
-    )
+    # Only pass TESSDATA_PREFIX when it actually points at a tessdata dir.
+    # The old hard-coded Android path does not exist in a normal Linux proot,
+    # and an invalid prefix makes tesseract fail, silently disabling every
+    # OCR feature (army-full check, upgrade priority, loot reads).
+    env = dict(os.environ)
+    candidates = [
+        os.environ.get("TESSDATA_PREFIX", ""),
+        "/usr/share/tesseract-ocr/5/tessdata",
+        "/usr/share/tesseract-ocr/4.00/tessdata",
+        "/usr/share/tessdata",
+        "/data/user/0/com.oc.ide/files/usr/share/tessdata",
+    ]
+    tessdata = next((p for p in candidates if p and os.path.isdir(p)), "")
+    if tessdata:
+        env["TESSDATA_PREFIX"] = tessdata
+    else:
+        env.pop("TESSDATA_PREFIX", None)
     path = Path(tempfile.mkstemp(suffix=".png")[1])
     try:
         if not imwrite(path, image):
             return ""
-        env = dict(os.environ, TESSDATA_PREFIX=tessdata)
         proc = subprocess.run(
             [binary, str(path), "stdout", "--psm", psm, *extra],
+            check=False,
             capture_output=True,
             timeout=25,
             env=env,

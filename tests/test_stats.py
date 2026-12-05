@@ -13,7 +13,8 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cocbot import cli, config as config_mod
+from cocbot import cli
+from cocbot import config as config_mod
 
 
 def main() -> int:
@@ -36,9 +37,8 @@ def main() -> int:
         assert rc == 0
         assert "attacks" in buf.getvalue() and "7" in buf.getvalue()
 
-    with mock.patch.object(config_mod, "LOG_DIR", tmp / "empty"):
-        with redirect_stdout(io.StringIO()):
-            assert cli.cmd_stats(Namespace(json=True)) == 1
+    with mock.patch.object(config_mod, "LOG_DIR", tmp / "empty"), redirect_stdout(io.StringIO()):
+        assert cli.cmd_stats(Namespace(json=True)) == 1
 
     print("PASS stats")
     return 0

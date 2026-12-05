@@ -59,6 +59,21 @@ def main() -> int:
     with mock.patch("cocbot.vision.ocr_lines", return_value=rows):
         assert bot.pick_upgrade_row() is None
 
+    # Walls are skipped unless allow_walls is on *and* priority asks for one.
+    wall_rows = [("Wall", 120)]
+    bot.cfg["upgrade"].update(
+        {"allow_defense": False, "priority": ["wall"], "allow_walls": False}
+    )
+    with mock.patch("cocbot.vision.ocr_lines", return_value=wall_rows):
+        assert bot.pick_upgrade_row() is None, "wall chosen with allow_walls off"
+    bot.cfg["upgrade"]["allow_walls"] = True
+    with mock.patch("cocbot.vision.ocr_lines", return_value=wall_rows):
+        match = bot.pick_upgrade_row()
+    assert match is not None and match.cy == y0 + 120, match
+    bot.cfg["upgrade"]["priority"] = ["army camp"]
+    with mock.patch("cocbot.vision.ocr_lines", return_value=wall_rows):
+        assert bot.pick_upgrade_row() is None, "wall chosen without wall priority"
+
     print("PASS upgrade rush")
     return 0
 

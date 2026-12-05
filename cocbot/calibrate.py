@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 
-from . import vision
 from .bot import OPTIONAL, REQUIRED
 from .device import BaseDevice, DeviceError, make_device
 from .vision import TemplateSet
@@ -194,11 +193,14 @@ def make_handler(calibrator: Calibrator):
             if not length:
                 return {}
             try:
-                return json.loads(self.rfile.read(length).decode("utf-8"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if isinstance(body, dict):
+                    return body
+                return {}
             except (ValueError, UnicodeDecodeError):
                 return {}
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             if self.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
             elif self.path.startswith("/screen.png"):
@@ -217,7 +219,7 @@ def make_handler(calibrator: Calibrator):
             else:
                 self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
 
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             if self.path.startswith("/api/save"):
                 body = self._body()
                 try:

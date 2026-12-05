@@ -19,22 +19,32 @@ break.
 
 Automated:
 
-- Find a match, deploy a full army along the map edge, wait for the result.
-- Surrender when a battle runs past the time limit.
-- Return home, dismiss dialogs, restart the game after an unknown screen.
+- Find a match, zoom/pan onto the base, deploy the full army + heroes + spells
+  just outside the red line on the two loot-richest sides, wait for the result.
+- Skip bases below a loot minimum before attacking (OCR of the scout loot
+  panel), with an optional search limit.
+- Surrender when a battle runs past the time limit, after a fixed delay, or
+  once the damage readout reaches a target.
+- Return home, dismiss dialogs, restart the game after an unknown screen
+  (bounded by a recovery limit).
 - Fill the army from a Cookbook recipe (if you calibrate those two buttons).
 - Auto-upgrade on a strategic-rush priority list: offence, heroes and Town Hall
   first, never walls or defences, never gems (`upgrade` in `config.json`).
 - Finish a placement/move screen: drop the building and tap the green tick
   (`placement` in `config.json`).
-- Randomised taps/delays, attack breaks, stats in `logs/stats.json`.
+- Randomised taps/delays, attack breaks, stats in `logs/stats.json`, and a
+  SQLite session history in `logs/history.db`.
 - Keep the screen on so screenshots stay valid.
 
 Not automated (by design, these need the macro system or manual play):
 
-- Skipping bases by loot value (needs OCR of the loot numbers).
-- Collecting from resource collectors / requesting clan troops.
-- Wall upgrades, and defences unless you set `upgrade.allow_defense: true`.
+- Collecting from every resource collector; a "Collect" button is tapped only
+  when `farm.collect_resources` is enabled.
+- Full wall-run automation with per-wall price reading, research/laboratory
+  upgrades, and defences unless you set `upgrade.allow_defense: true`. Walls
+  can be upgraded only through the suggested-upgrade row (`allow_walls`), and
+  the reference bot's dedicated wall flow still needs a live template/price
+  calibration.
 
 TH1 → "max TH" is a progression, not one button: the bot farms loot forever,
 you spend it. `macros/` lets you record your preferred upgrade flow once;
@@ -79,8 +89,8 @@ cocbot doctor           # backend, screen size, game, screenshot test
 `doctor` also validates `config.json`, reports whether `tesseract` is installed,
 and shows which optional feature template sets are ready (training, auto-upgrade,
 placement, reward/modal). `cocbot detect` prints each template's score against
-the live screen (useful when a screen reads as `unknown`), and `cocbot stats`
-summarises the last run.
+the live screen (useful when a screen reads as `unknown`), `cocbot stats`
+summarises the last run, and `cocbot history` lists recorded sessions.
 
 `/sdcard` is mounted `noexec`, so run scripts with `bash run.sh ...` unless
 `setup.sh` has installed the `$PREFIX/bin/cocbot` launcher (it does).
@@ -188,15 +198,34 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
     "attacks_before_break": 12,
     "break_minutes": [8, 20],
     "battle_max_seconds": 210,
-    "deploy_columns": 7,
+    "surrender_after_seconds": 0,
+    "surrender_damage": 0,
     "deploy_sides": 2,
-    "troop_repeat": 4,
     "require_full_army": true,
-    "train_each_attack": true
+    "train_each_attack": true,
+    "minimum_gold": 0,
+    "minimum_elixir": 0,
+    "minimum_dark": 0,
+    "max_searches": 0,
+    "collect_resources": false
+  },
+  "deploy": {
+    "zoom_out": true,
+    "auto_pan": true,
+    "detect_red_line": true,
+    "zoom_in_after": 0.0,
+    "columns": 9,
+    "hold_ms": 600,
+    "box_margin": 0.03,
+    "safe_x": 0.03,
+    "safe_top": 0.10,
+    "safe_bottom": 0.82,
+    "require_ground": true
   },
   "safety": {
     "max_runtime_minutes": 180,
     "max_unknown_steps": 10,
+    "max_recoveries": 3,
     "screenshot_interval": 0.35,
     "jitter_px": 5,
     "delay_scale": 1.0
@@ -206,6 +235,7 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
     "dry_run": false,
     "strategy": "rush",
     "allow_defense": false,
+    "allow_walls": false,
     "attempt_every_attacks": 4,
     "max_per_run": 2,
     "priority": [
@@ -222,6 +252,19 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
     "target": [0.5, 0.62],
     "attempts_per_run": 3
   },
+  "history": {
+    "enabled": true,
+    "path": "logs/history.db"
+  },
+  "reading": {
+    "scout": {
+      "gold": [0.0484, 0.1250, 0.1172, 0.0361],
+      "elixir": [0.0484, 0.1764, 0.1172, 0.0361],
+      "dark": [0.0484, 0.2306, 0.1172, 0.0361]
+    },
+    "damage": [0.9141, 0.7250, 0.0742, 0.0500],
+    "collect": [0.0, 0.12, 1.0, 0.55]
+  },
   "logs": {
     "keep_fail": 40,
     "max_log_mb": 5
@@ -231,16 +274,40 @@ Note: `adb pair/connect` needs `pkg install android-tools`.
 
 - `deploy_sides` is how many loot-richest edges to attack from (2 = the two
   sides with the most gold/elixir storage). Troops are spread along those edges.
-- `troop_repeat` × `deploy_columns` = taps per attack; lower it if you run out
-  of troops early, raise it for big armies.
+- `deploy` controls battle placement: the bot pinches the camera out
+  (`zoom_out`), swipes to centre the base (`auto_pan`), arms one troop so CoC
+  draws the red no-deploy line, then drops every troop/hero/spell slot *just
+  outside* that per-base line on the two loot-richest sides. Every slot is one
+  adb call (tap card, short hold) so the army lands together instead of one
+  troop at a time.
+  - `detect_red_line` re-detects the boundary on each base (it moves per base).
+  - `zoom_in_after` (0 = off) zooms in after that fraction of the slots so the
+    rest lands closer to the core.
+  - `box_margin`, `safe_x`, `safe_top`, `safe_bottom` keep taps off the base,
+    the HUD and the troop tray; `require_ground` skips points on buildings.
+    `deploy.columns` sets how many points each side gets.
 - `require_full_army` makes the bot wait on the army screen until the troop and
   spell counters read full before it starts a battle (army-full check uses OCR).
+- `minimum_gold` / `minimum_elixir` / `minimum_dark` skip scout offers below
+  those values (all 0 = attack every base). `max_searches` stops the skipping
+  after N tries in a session so the bot never loops on Next forever.
+- `surrender_after_seconds` ends a battle a fixed time after the first drop
+  (0 = wait for `battle_max_seconds`); `surrender_damage` ends it once the
+  damage readout reaches that percentage (0 = off).
+- `collect_resources` lets the bot OCR and tap a visible "Collect" button on the
+  home base once per attack cycle.
+- `history` writes every session/attack/skip to SQLite; see it with
+  `python -m cocbot history`. Set `enabled: false` to turn it off.
+- `reading` holds the OCR regions as screen fractions, so they scale to any
+  resolution. Tune them if the scout loot or damage number is not read.
 - `threshold` lower = more matches but more false positives. 0.86 is a good
   start; go to 0.90 on a 1440p screen.
 - `delay_scale: 2` makes everything twice as slow and less mechanical.
 - `upgrade.strategy: "rush"` keeps builders on the `priority` list only. If
   OCR sees no priority item it does nothing that cycle rather than upgrading a
   defence; set `allow_defense: true` to allow the game's first suggestion instead.
+  Add `"wall"` to `priority` and set `allow_walls: true` to let the same
+  suggested-upgrade flow spend on a visible Wall row (still never gems).
   `dry_run: true` logs the choice without confirming, useful for a first run.
 - `placement.target` is where a building is dropped on the base, as fractions of
   the screen. Run `cocbot place` once to test it, then it also happens inside the
