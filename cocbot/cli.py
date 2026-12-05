@@ -244,6 +244,52 @@ def cmd_place(args) -> int:
     return 0
 
 
+def cmd_stats(args) -> int:
+    path = config_mod.LOG_DIR / "stats.json"
+    if not path.exists():
+        print("no stats yet: logs/stats.json is written after each run")
+        return 1
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"cannot read {path}: {exc}")
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    order = [
+        "attacks", "sessions", "unknown_screens", "attacks_per_hour",
+        "runtime_seconds", "started_at", "ended_at",
+    ]
+    for key in order:
+        if key in data:
+            print(f"{key:<18} {data[key]}")
+    return 0
+
+
+def cmd_detect(args) -> int:
+    cfg = config_mod.load()
+    try:
+        device = make_device(cfg)
+        image = device.screencap()
+    except DeviceError as exc:
+        print(f"capture failed: {exc}")
+        return 2
+    templates = TemplateSet()
+    threshold = float(cfg["vision"]["threshold"])
+    rows = []
+    for name in templates.names:
+        match = templates.find(name, image, 0.0)
+        if match:
+            rows.append((match.score, name, match.cx, match.cy))
+    rows.sort(reverse=True)
+    print(f"screen {image.shape[1]}x{image.shape[0]}  threshold {threshold}")
+    for score, name, cx, cy in rows[: max(1, args.limit)]:
+        mark = "*" if score >= threshold else " "
+        print(f"{mark} {name:<20} {score:.3f}  @({cx},{cy})")
+    return 0
+
+
 def cmd_pair(args) -> int:
     """Pair/connect adb to this same phone (no PC): wireless debugging."""
     import shutil
@@ -348,6 +394,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("templates", help="list recorded templates")
     p.set_defaults(func=cmd_templates)
+
+    p = sub.add_parser("stats", help="show the last run's stats")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("detect", help="score every template against the current screen")
+    p.add_argument("--limit", type=int, default=15)
+    p.set_defaults(func=cmd_detect)
 
     p = sub.add_parser("macro", help="replay a recorded macro")
     p.add_argument("name")

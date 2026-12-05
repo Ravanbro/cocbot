@@ -78,7 +78,9 @@ cocbot doctor           # backend, screen size, game, screenshot test
 
 `doctor` also validates `config.json`, reports whether `tesseract` is installed,
 and shows which optional feature template sets are ready (training, auto-upgrade,
-placement, reward/modal).
+placement, reward/modal). `cocbot detect` prints each template's score against
+the live screen (useful when a screen reads as `unknown`), and `cocbot stats`
+summarises the last run.
 
 `/sdcard` is mounted `noexec`, so run scripts with `bash run.sh ...` unless
 `setup.sh` has installed the `$PREFIX/bin/cocbot` launcher (it does).
