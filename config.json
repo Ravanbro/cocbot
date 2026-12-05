@@ -1,0 +1,44 @@
+{
+  "device": {
+    "backend": "auto",
+    "rish": "rish",
+    "adb": "adb",
+    "adb_serial": "127.0.0.1:5555",
+    "sdcard": "/sdcard/cocbot",
+    "command_timeout": 30
+  },
+  "vision": {
+    "threshold": 0.86,
+    "ref_width": 0
+  },
+  "farm": {
+    "attacks_before_break": 12,
+    "break_minutes": [
+      8,
+      20
+    ],
+    "battle_max_seconds": 210,
+    "deploy_columns": 7,
+    "deploy_sides": 2,
+    "troop_repeat": 4,
+    "require_full_army": true,
+    "train_each_attack": true
+  },
+  "safety": {
+    "max_runtime_minutes": 180,
+    "max_unknown_steps": 10,
+    "screenshot_interval": 0.35,
+    "jitter_px": 5,
+    "delay_scale": 1.0
+  },
+  "upgrade": {
+    "enabled": false,
+    "dry_run": true,
+    "attempt_every_attacks": 4,
+    "max_per_run": 2
+  },
+  "placement": {
+    "enabled": false,
+    "move": "move"
+  }
+}
