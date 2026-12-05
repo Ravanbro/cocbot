@@ -76,6 +76,10 @@ cocbot setup            # folders + config + dependency report
 cocbot doctor           # backend, screen size, game, screenshot test
 ```
 
+`doctor` also validates `config.json`, reports whether `tesseract` is installed,
+and shows which optional feature template sets are ready (training, auto-upgrade,
+placement, reward/modal).
+
 `/sdcard` is mounted `noexec`, so run scripts with `bash run.sh ...` unless
 `setup.sh` has installed the `$PREFIX/bin/cocbot` launcher (it does).
 

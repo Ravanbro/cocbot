@@ -683,6 +683,9 @@ class Bot:
 
     # -- main loop -------------------------------------------------------
     def run(self, max_minutes: float | None = None) -> dict:
+        problems = config_mod.validate(self.cfg)
+        if problems:
+            raise BotStuck("invalid config: " + "; ".join(problems))
         missing = self.missing_templates()
         if missing:
             raise BotStuck(

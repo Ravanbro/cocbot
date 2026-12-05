@@ -104,6 +104,63 @@ def load(path: Path | None = None) -> dict:
     return _merge(DEFAULTS, user)
 
 
+def validate(cfg: dict) -> list[str]:
+    """Return a list of human-readable config problems (empty means valid)."""
+    problems: list[str] = []
+
+    def value(section: str, key: str, default=None):
+        return (cfg.get(section) or {}).get(key, default)
+
+    def number(section: str, key: str, default, lo=None, hi=None, cast=float):
+        raw = value(section, key, default)
+        try:
+            num = cast(raw)
+        except (TypeError, ValueError):
+            problems.append(f"{section}.{key} must be a number, got {raw!r}")
+            return
+        if lo is not None and num < lo:
+            problems.append(f"{section}.{key} must be >= {lo}, got {num}")
+        if hi is not None and num > hi:
+            problems.append(f"{section}.{key} must be <= {hi}, got {num}")
+
+    number("vision", "threshold", 0.86, 0.0, 1.0)
+    number("farm", "deploy_columns", 7, 1, cast=int)
+    number("farm", "deploy_sides", 2, 1, 4, cast=int)
+    number("farm", "troop_repeat", 4, 1, cast=int)
+    number("farm", "battle_max_seconds", 210, 1)
+    number("farm", "attacks_before_break", 12, 0, cast=int)
+    number("safety", "max_runtime_minutes", 180, 1)
+    number("safety", "max_unknown_steps", 10, 1, cast=int)
+    number("safety", "screenshot_interval", 0.35, 0.0)
+    number("safety", "jitter_px", 5, 0, cast=int)
+    number("safety", "delay_scale", 1.0, 0.0)
+    number("upgrade", "attempt_every_attacks", 4, 0, cast=int)
+    number("upgrade", "max_per_run", 2, 0, cast=int)
+    number("placement", "attempts_per_run", 3, 0, cast=int)
+    number("logs", "keep_fail", 40, 0, cast=int)
+    number("logs", "max_log_mb", 5, 0)
+
+    target = value("placement", "target", [0.5, 0.62])
+    if not (
+        isinstance(target, (list, tuple))
+        and len(target) == 2
+        and all(isinstance(v, (int, float)) and 0.0 <= float(v) <= 1.0 for v in target)
+    ):
+        problems.append(
+            f"placement.target must be two fractions 0..1, got {target!r}"
+        )
+
+    priority = value("upgrade", "priority", [])
+    if not (isinstance(priority, list) and all(isinstance(k, str) for k in priority)):
+        problems.append("upgrade.priority must be a list of strings")
+
+    backend = str(value("device", "backend", "auto")).lower()
+    if backend not in ("auto", "rish", "adb"):
+        problems.append(f"device.backend must be auto/rish/adb, got {backend!r}")
+
+    return problems
+
+
 def write_default(path: Path | None = None) -> Path:
     path = path or CONFIG_PATH
     path.parent.mkdir(parents=True, exist_ok=True)

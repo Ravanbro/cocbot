@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -12,6 +14,17 @@ from . import macros, vision
 from .bot import OPTIONAL, REQUIRED, Bot, BotStuck
 from .device import DeviceError, make_device
 from .vision import TemplateSet
+
+# Optional template groups: a feature only works when its whole set is present.
+FEATURE_TEMPLATES = {
+    "training (cookbook)": ["cookbook_tab", "use_button"],
+    "auto-upgrade (rush)": [
+        "build_button", "rec_panel", "suggested_row", "upgrade_button",
+        "confirm_button", "gold_icon", "gem_icon",
+    ],
+    "placement": ["move", "place_confirm", "place_cancel"],
+    "reward/modal": ["chest", "skip_button", "try_again"],
+}
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -54,13 +67,25 @@ def cmd_doctor(args) -> int:
         print("opencv  : MISSING -> pkg install opencv-python")
         return 1
 
+    problems = config_mod.validate(cfg)
+    print(f"config  : {'ok' if not problems else str(len(problems)) + ' problem(s)'}")
+    for problem in problems:
+        print(f"          - {problem}")
+
+    tesseract = os.environ.get("TESSERACT", "tesseract")
+    if shutil.which(tesseract):
+        print(f"tesseract: {shutil.which(tesseract)}")
+    else:
+        print("tesseract: MISSING -> pkg install tesseract (OCR checks are skipped)")
+
     templates = TemplateSet()
     print(f"templates: {len(templates.names)} (ref_width={templates.ref_width})")
     missing = [n for n in REQUIRED if not templates.has(n)]
-    if missing:
-        print("missing  : " + ", ".join(missing))
-    else:
-        print("missing  : none")
+    print("required : " + ("none missing" if not missing else "MISSING " + ", ".join(missing)))
+    for label, names in FEATURE_TEMPLATES.items():
+        gaps = [n for n in names if not templates.has(n)]
+        state = "ready" if not gaps else "missing " + ", ".join(gaps)
+        print(f"  {label:<20} {state}")
 
     try:
         device = make_device(cfg)
@@ -76,8 +101,8 @@ def cmd_doctor(args) -> int:
         print(f"backend  : FAILED - {exc}")
         return 2
 
-    if missing:
-        print("next: python -m cocbot calibrate")
+    if missing or problems:
+        print("next: fix the items above, then python -m cocbot calibrate")
         return 1
     return 0
 
@@ -124,6 +149,12 @@ def cmd_run(args) -> int:
         cfg["safety"]["delay_scale"] = args.delay_scale
     if args.backend:
         cfg["device"]["backend"] = args.backend
+    problems = config_mod.validate(cfg)
+    if problems:
+        print("invalid config:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 2
     bot = Bot(cfg, dry_run=args.dry_run)
 
     try:
